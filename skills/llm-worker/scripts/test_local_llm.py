@@ -539,8 +539,8 @@ class ToolTest(unittest.TestCase):
         self.assertIn("cause_effect", tool.TYPES)
         ev_tool = json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": "bash", "state": {"input": {"command": "echo hi"}}}})
         ev_text = json.dumps({"type": "text", "part": {"text": "hello  world"}})
-        self.assertEqual(tool.summarize_event(ev_tool), "tool: bash echo hi")
-        self.assertEqual(tool.summarize_event(ev_text), "text: hello world")
+        self.assertEqual(tool.summarize_event(ev_tool), "calling: bash echo hi")
+        self.assertEqual(tool.summarize_event(ev_text), "replying: hello world")
 
 
 if __name__ == "__main__":

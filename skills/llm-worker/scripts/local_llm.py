@@ -55,7 +55,7 @@ REFINE_BACKUP = 50_000_000  # bytes
 PING = "Packet: the status is READY. Question: what is the status?"
 WORK_MESSAGE = ("Do the task in the attached file step by step. Use short single-step tool calls and write "
                 "one brief line before each call stating what you are doing and why. Do not overthink "
-                "before acting. When done, report the result in at most 5 lines.")
+                "before acting. Do not use sleep/Start-Sleep. When done, report the result in at most 5 lines.")
 
 
 class SetupError(Exception):
@@ -228,6 +228,11 @@ def kill_tree(process):
             pass
 
 
+def short_model(model):
+    """Return a short readable model name without provider prefix or tag."""
+    return model.split("/")[-1].split(":")[0] if model else "model"
+
+
 def summarize_event(line):
     """Turn one JSON event line from opencode into a short status string."""
     text = line.strip()
@@ -247,11 +252,11 @@ def summarize_event(line):
         detail = state.get("input", "")
         if isinstance(detail, dict):
             detail = detail.get("command") or detail.get("path") or detail.get("filePath") or ""
-        return f"tool: {name} {str(detail)[:60]}".strip()
+        return f"calling: {name} {str(detail)[:60]}".strip()
     content = part.get("text") or event.get("text") or ""
     if isinstance(content, str) and content.strip():
         one_line = " ".join(content.split())
-        return f"text: {one_line[:75]}"
+        return f"replying: {one_line[:75]}"
     return ""
 
 
@@ -420,9 +425,20 @@ def call_model(config, model, role, message, cwd, attachment=None, limit=None, l
     save_json(marker, {"pid": os.getpid()})
     finished = stopped = False
 
+    mname = short_model(model)
+    last_printed = [None, 0.0]
+
     def progress(seconds, status=""):
         tag = f"{label or role}  {seconds:3.0f}s/{limit}s"
-        print(f"[{tag}] {status or 'waiting...'}", flush=True)
+        if not status:
+            print(f"[{tag}] waiting for {mname}...", flush=True)
+            return
+        if status == last_printed[0]:
+            idle = seconds - last_printed[1]
+            print(f"[{tag}] still waiting on last step (+{idle:.0f}s)", flush=True)
+            return
+        last_printed[0], last_printed[1] = status, seconds
+        print(f"[{tag}] {mname} {status}", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="local_llm_") as temp:
         cmd = [exe, "run", "--session", session, "--model", model, "--agent", config["agents"][role],
@@ -1204,8 +1220,8 @@ def work_task(config, model, plan, task):
         skey = session_key(plan, task)
         existing = load_sessions(plan).get(skey, {}).get("id") if skey and not attempt_state(plan, task)["count"] else None
         mode_note = f"continue {skey} -> {existing}" if existing else (f"fresh ({skey})" if skey else "fresh")
-        print(f"\n=== [{task}] (attempt {attempt_state(plan, task)['count'] + 1}/{config['max_attempts']}, "
-              f"limit {time_limit(config, plan, task)}s, session: {mode_note}) ===", flush=True)
+        print(f"\n=== [{task}] model={short_model(model)} | attempt {attempt_state(plan, task)['count'] + 1}/{config['max_attempts']} | "
+              f"limit {time_limit(config, plan, task)}s | session={mode_note} ===", flush=True)
         idea = pick_idea(config, model, plan, task, run)
         packet = plan.packet(task) + idea
         guide = attempt_state(plan, task)["guide"]
@@ -1213,7 +1229,8 @@ def work_task(config, model, plan, task):
         if idea:
             refine_once(config, model, plan, task, packet, run)
         passed, text = settle(config, plan, task, run)
-        print(f"[{'PASS' if passed else 'FAIL'} {task}]", flush=True)
+        note = " (after timeout; check succeeded)" if passed and run.get("timeout") else ""
+        print(f"[{'PASS' if passed else 'FAIL'} {task}{note}]", flush=True)
         if passed:
             return run["id"]
         print(text, flush=True)
