@@ -1172,8 +1172,14 @@ def ask_worker(config, model, plan, task, packet, run, session_id=None):
     run["timeout"] = reply["timeout"]
     run["session"] = reply.get("session")
     run["in_peak"] = reply["in"]
-    print(f"{task}: {model}  in {reply['in']}  out {reply['out']}  work {reply['work_sec']:.0f}s"
-          f"  wait {reply['sec'] - reply['work_sec']:.0f}s  {reply['error']}\n  {reply['text'][-400:]}", flush=True)
+    err_note = f" | err={reply['error']}" if reply["error"] else ""
+    print(f"  stats: {short_model(model)} | in={reply['in']} | out={reply['out']}"
+          f" | work={reply['work_sec']:.0f}s | wait={reply['sec'] - reply['work_sec']:.0f}s{err_note}", flush=True)
+    tail_lines = [line.rstrip() for line in reply["text"].splitlines() if line.strip()][-5:]
+    if tail_lines:
+        print("  reply:", flush=True)
+        for line in tail_lines:
+            print(f"    | {line}", flush=True)
     if reply["in"] > config["budget"]["work_warn_tokens"]:
         print(f"WARN {task}: context reached {reply['in']} tokens. Split the task or give less to read")
     tries = attempt_state(plan, task)
@@ -1220,7 +1226,8 @@ def work_task(config, model, plan, task):
         skey = session_key(plan, task)
         existing = load_sessions(plan).get(skey, {}).get("id") if skey and not attempt_state(plan, task)["count"] else None
         mode_note = f"continue {skey} -> {existing}" if existing else (f"fresh ({skey})" if skey else "fresh")
-        print(f"\n=== [{task}] model={short_model(model)} | attempt {attempt_state(plan, task)['count'] + 1}/{config['max_attempts']} | "
+        print("------------------------------------", flush=True)
+        print(f"=== [{task}] model={short_model(model)} | attempt {attempt_state(plan, task)['count'] + 1}/{config['max_attempts']} | "
               f"limit {time_limit(config, plan, task)}s | session={mode_note} ===", flush=True)
         idea = pick_idea(config, model, plan, task, run)
         packet = plan.packet(task) + idea
@@ -1233,7 +1240,9 @@ def work_task(config, model, plan, task):
         print(f"[{'PASS' if passed else 'FAIL'} {task}{note}]", flush=True)
         if passed:
             return run["id"]
-        print(text, flush=True)
+        summary_lines = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("##")][-3:]
+        for line in summary_lines:
+            print(f"  why: {line}", flush=True)
         run.update({"start": time.time(), "model_sec": 0.0, "work_sec": 0.0, "in": 0, "out": 0, "said": ""})
 
 

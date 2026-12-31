@@ -542,6 +542,20 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(tool.summarize_event(ev_tool), "calling: bash echo hi")
         self.assertEqual(tool.summarize_event(ev_text), "replying: hello world")
 
+    def test_lessons_recurring_error_and_style_comparison(self):
+        base = {"plan": "p", "kind": "code", "model": "m", "mode": "work", "attempt": 1,
+                "start": "2027-01-01T00:00:00", "end": "2027-01-01T00:00:10",
+                "sec": 10, "work_sec": 8, "wait_sec": 2, "in": 1000, "out": 100, "timing_ok": True}
+        rows = [
+            {**base, "run": "r1", "task": "P0.1", "style": "script", "result": "pass", "error_type": ""},
+            {**base, "run": "r2", "task": "P0.2", "style": "script", "result": "pass", "error_type": ""},
+            {**base, "run": "r3", "task": "P0.3", "style": "steps", "result": "fail", "error_type": "timeout"},
+            {**base, "run": "r4", "task": "P0.4", "style": "steps", "result": "fail", "error_type": "timeout"},
+        ]
+        advice = ledger.lessons(rows, 2)
+        self.assertTrue(any("Recurring error 'timeout': 2 times" in line for line in advice))
+        self.assertTrue(any("Style comparison for code on m" in line for line in advice))
+
 
 if __name__ == "__main__":
     unittest.main()

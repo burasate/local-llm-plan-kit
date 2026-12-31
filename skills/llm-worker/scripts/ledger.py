@@ -95,12 +95,13 @@ def report(rows, per_task):
             lines.append(f"{run['task']:<6} {run['start'][:19]}  {run['end'][11:19]}  {run['work'] or 0:>6.0f} {run['wait']:>6.0f} {run['sec']:>6.0f}"
                          f" {run['estimate'] or '-':>6} {run['attempts']:>6}  {run['result']}{note}")
         lines.append("")
-    lines.append("kind / style / model: runs, passed first time, median work sec, median output tokens")
+    lines.append("kind / style / model: runs, passed first time, median work sec, median in/out tokens")
     for (kind, style, model), group in by(runs, "kind", "style", "model"):
         timed = [run["work"] for run in group if run["work"] is not None and run["timing_ok"] and run["result"] == "pass"]
         first = sum(run["first_pass"] for run in group)
         lines.append(f"  {kind} / {style} / {model}: {len(group)}, {100 * first / len(group):.0f}%, "
-                     f"{f'{median(timed):.0f}' if timed else '-'}, {median(run['out'] for run in group):.0f}")
+                     f"{f'{median(timed):.0f}' if timed else '-'}, "
+                     f"{median(run['in'] for run in group):.0f}/{median(run['out'] for run in group):.0f}")
     return "\n".join(lines) if runs else "no finished attempts yet"
 
 
@@ -127,6 +128,23 @@ def lessons(rows, minimum):
         if len(group) >= minimum:
             good = sum(row["result"] == "pass" for row in group)
             out.append(f"- Retry with '{stage}' help: worked {good}/{len(group)}.")
+    # Recurring error types help decide what to put into playbook.json or preflight checks.
+    failed_rows = [r for r in rows if r.get("result") != "pass" and r.get("error_type") and r.get("mode") != "bench"]
+    for (err,), group in by(failed_rows, "error_type"):
+        if len(group) >= minimum:
+            out.append(f"- Recurring error '{err}': {len(group)} times. Add a playbook fix or preflight check.")
+    # Compare real-world styles when at least two styles have enough runs for the same (kind, model).
+    for (kind, model), group in by(runs, "kind", "model"):
+        stats = []
+        for (style,), items in by(group, "style"):
+            if len(items) < minimum:
+                continue
+            rate = 100 * sum(r["first_pass"] for r in items) / len(items)
+            timed = [r["work"] for r in items if r["work"] is not None and r["timing_ok"] and r["result"] == "pass"]
+            sec = f"{median(timed):.0f}s" if timed else "-"
+            stats.append(f"{style} ({rate:.0f}% 1st-pass, {sec}, n={len(items)})")
+        if len(stats) > 1:
+            out.append(f"- Style comparison for {kind} on {model}: {', '.join(stats)}.")
     benches = [row for row in rows if row.get("mode") == "bench" and "work_sec" in row]
     for (kind, model, _), group in by(benches, "kind", "model", "bench"):
         good = [(median(r["work_sec"] for r in items), style, len(items))

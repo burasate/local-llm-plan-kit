@@ -18,6 +18,20 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 | ติด error loop / เหตุผลบิดเบือน | 🧩 มี playbook, fallback, retry limit และสถานะ `[?]` `BREAKDOWN` เพื่อแตกงานย่อย |
 | Overthinking | ⏱️ มี timeout ต่อ task, live polling ดูสถานะสด และ interrupt session ถึงฝั่ง server |
 
+## ⚖️ Subagent ทั่วไป vs local-llm-plan-kit
+
+| ประเด็น | 🔀 Subagent ทั่วไป | 🤖 local-llm-plan-kit |
+|---|---|---|
+| **การวางแผนและตรวจความเข้าใจ** | สั่งแล้วลงมือเลย ไม่มีด่านทดสอบว่าเข้าใจโจทย์จริง | Flagship แตก task + สอบ `exam` (`cause_effect` + `why`) + `seal` ด้วย hash ก่อนเริ่ม |
+| **เกณฑ์คำว่า "เสร็จ"** | เชื่อคำรายงานของโมเดลเอง | Script รัน check command และอัปเดต `STATE.md` เอง |
+| **การคุมบริบท (Context)** | Context โตไปเรื่อยๆ เสี่ยงหลุดโฟกัส | ส่งเฉพาะ task packet เลือกได้ทั้ง `session: fresh` และ `session: continue <key>` พร้อม auto-reset เมื่อเกินงบ |
+| **ความปลอดภัย** | อาศัยคำสั่งใน prompt เป็นหลัก | จำกัดสิทธิ์ใน agent file, ห้าม `sleep`/`Start-Sleep`, และตรวจ `forbidden_change` |
+| **เมื่อพลาดหรือเหตุผลบิดเบือน** | มักวนแก้ลูปเดิมหรือให้คนเข้ามาแก้ขัด | Playbook → Fallback → `[?]` `BREAKDOWN` (แตกงานย่อย) → `BLOCKED` |
+| **ความโปร่งใสระหว่างรัน** | เห็นแค่ตอนจบหรือข้อความยาวเหยียด | Live polling แสดงชื่อโมเดล, step ปัจจุบัน, ลดบรรทัดซ้ำ และเส้นคั่นอ่านง่าย |
+| **ต้นทุนและความเร็ว** | ใช้โมเดลใหญ่ทำงานซ้ำๆ เปลือง token/cost | Flagship วางแผนครั้งเดียว แล้วให้ local LLM รันงานจริงด้วย cost ต่ำ |
+
+> *Subagent เหมาะกับงานสั้นๆ ที่โมเดลใหญ่ทำเองได้ทันที ส่วน `local-llm-plan-kit` สร้างมาเพื่อให้โมเดลเล็กทำงานหลายขั้นตอนได้แม่นยำ ตรวจสอบได้จริง และไม่หลุดลูปจนคนต้องเข้ามาแก้ขัดบ่อยๆ*
+
 ## 🚀 Quick start
 
 ### 1. Install
@@ -113,7 +127,11 @@ Flagship กำหนด art direction, constraints และ decision rules ไ
 
 ### 📈 Learning ledger
 
-Script log ทุก attempt แล้วสรุปเป็น lessons ให้ flagship ใช้ปรับ estimate และ plan รอบถัดไป
+Script log ทุก attempt ไว้ 2 ชั้นเพื่อให้ `llm-manager` วางแผนฉลาดขึ้นเรื่อยๆ โดยไม่รั่วข้อมูลโปรเจกต์:
+- **ส่วนตัวในแผน (`<plan>/.local_llm/ledger.jsonl`):** เก็บครบทั้ง error text และคำอธิบายของโมเดล เพื่อดึงวิธีแก้ไปเติม `playbook.json`
+- **แชร์ข้ามทุกแผน (`~/.local/share/local_llm/ledger.jsonl`):** เก็บเฉพาะตัวเลขและหมวดหมู่ (hash ชื่อโปรเจกต์ทิ้ง)
+
+`learn` สรุปสถิติเพื่อช่วยเลือก `style` (`script`/`skeleton`/`steps`), ตั้ง `เวลาคาด`, จับ **error ที่เกิดซ้ำบ่อย**, และ **เทียบประสิทธิภาพของแต่ละ `style` จากงานจริง** รวมถึงแสดงค่ามัธยฐาน `in`/`out` token ต่อกลุ่ม
 
 | Metric | ความหมาย |
 |---|---|
