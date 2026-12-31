@@ -31,7 +31,7 @@ import ledger  # noqa: E402
 import local_llm as tool  # noqa: E402
 
 VERSION = (HERE / "VERSION").read_text(encoding="utf-8").strip()
-SKILLS = ("llm-manager", "llm-worker")
+SKILLS = ("llm-manager", "llm-worker", "llm-help")
 HOME = Path("skills/llm-worker")
 CONFIG, LOCK, MANIFEST = HOME / "config.json", HOME / "agents.lock.json", HOME / "install.json"
 # Names before 0.2.0. An update moves the settings and removes the old folders.
@@ -120,7 +120,7 @@ def old_paths(target):
     names = [Path(name) for name in read_json(target / OLD_HOME / MANIFEST.name).get("files", {})]
     if not names:  # the first versions had no manifest
         names = [Path("skills", OLD_SKILLS[path.parts[1]], *path.parts[2:])
-                 for path in kit_files() if path.parts[0] == "skills"]
+                 for path in kit_files() if path.parts[0] == "skills" and path.parts[1] in OLD_SKILLS]
     if any(path.is_absolute() or ".." in path.parts for path in names):
         raise InstallError("the old install.json was edited: a path leaves the config folder")
     names += [OLD_HOME / path.name for path in (CONFIG, LOCK, MANIFEST)]

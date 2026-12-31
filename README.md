@@ -234,6 +234,7 @@ agents/                  permission ของ local LLM แต่ละ role
 commands/                /llm-manager, /llm-worker และ /llm-help
 skills/llm-manager/      planner skill + templates
 skills/llm-worker/       executor skill + CLI
+skills/llm-help/         help skill
 examples/lab/            sample plan 4 tasks + bench variants
 tests/                   installer tests
 ```

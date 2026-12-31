@@ -13,6 +13,7 @@ description: Explain what the local LLM plan kit is and how to use it. Started b
 - มีคำถาม: ตอบเฉพาะข้อนั้นจากข้อมูลด้านล่าง ถ้าไม่มีคำตอบ ให้อ่าน `../llm-manager/SKILL.md` หรือ `../llm-worker/SKILL.md` ห้ามเดา
 - ถามว่าใช้โมเดลเล็กตัวไหน: อ่านค่า `model` ใน `../llm-worker/config.json`
 - ผู้ใช้มีงานอยู่แล้ว: เรียบเรียงเป็นคำสั่ง `/llm-manager ...` ให้คัดลอก
+
 ## คืออะไร
 
 โมเดลใหญ่ (Claude, GPT, Gemini) วางแผน โมเดลเล็กในเครื่องลงมือทีละ task และสคริปต์ตรวจผลทุก task
