@@ -4,6 +4,7 @@
 
 - เปลี่ยนชื่อสกิล: `plan-for-local` → `llm-manager`, `run-local-plan` → `llm-worker` ตัวติดตั้งย้ายค่าเดิมให้
 - เพิ่ม `/llm-manager` และ `/llm-worker` ทำงานเฉพาะเมื่อผู้ใช้เรียก
+- เพิ่ม `/llm-help` อธิบายเครื่องมือและวิธีใช้
 - `llm-manager` จบที่แผนล็อกแล้ว `llm-worker` เป็นตัวสั่งลงมือ
 - โหมดเร็วเป็นค่าเริ่มต้น: `stress --final --quick` สอบรอบเดียว
 

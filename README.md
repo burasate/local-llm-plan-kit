@@ -44,7 +44,7 @@ python install.py --model provider/model
 
 ### 2. Prompt
 
-เปิด project ของคุณใน Build mode เลือก flagship model แล้วเรียก 2 command นี้:
+เปิด project ของคุณใน Build mode เลือก flagship model แล้วเรียกตามลำดับ:
 
 ```text
 /llm-manager merge ไฟล์ CSV ใน data/ เป็น report เดียว ห้ามแก้ source file
@@ -55,6 +55,7 @@ python install.py --model provider/model
 |---|---|---|
 | `/llm-manager <งาน>` | flagship | แตก task → exam → seal แล้วหยุด |
 | `/llm-worker [plan folder]` | local LLM | execute plan ที่ seal แล้ว script verify ทุก task |
+| `/llm-help [คำถาม]` | model ที่เลือกอยู่ | อธิบายว่า kit นี้คืออะไรและใช้ยังไง |
 
 - **Manual only:** ถ้าไม่เรียก command session จะทำงานตามปกติ skill ไม่ auto-invoke
 - **รวดเดียวจบ:** `/llm-manager แล้วรันเลย: <งาน>`
@@ -230,7 +231,7 @@ AGENT_INSTALL.md         install guide สำหรับ agent
 install.py               install / update / uninstall
 config.example.json      default config
 agents/                  permission ของ local LLM แต่ละ role
-commands/                /llm-manager และ /llm-worker
+commands/                /llm-manager, /llm-worker และ /llm-help
 skills/llm-manager/      planner skill + templates
 skills/llm-worker/       executor skill + CLI
 examples/lab/            sample plan 4 tasks + bench variants
@@ -241,7 +242,7 @@ tests/                   installer tests
 
 - Exam 100% แปลว่าเข้าใจ plan ไม่ได้ guarantee ว่างานจะสำเร็จ
 - Quality ของ output เชื่อได้เท่ากับ check command ใน plan
-- ยังไม่ได้ทดสอบ end-to-end จาก prompt เดียว รวม auto-repair
+- End-to-end ทดสอบผ่านกับ sample งาน merge CSV 1 task เท่านั้น ยังไม่ได้ทดสอบ auto-repair
 - ยังไม่ได้ทดสอบบน macOS และ Linux
 
 ## Development
