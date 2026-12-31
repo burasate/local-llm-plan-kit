@@ -18,6 +18,8 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 | ติด error loop / เหตุผลบิดเบือน | 🧩 มี playbook, fallback, retry limit และสถานะ `[?]` `BREAKDOWN` เพื่อแตกงานย่อย |
 | Overthinking | ⏱️ มี timeout ต่อ task, live polling ดูสถานะสด และ interrupt session ถึงฝั่ง server |
 
+> 📺 **Live status ของน้อง (`work`):** `🚀` เริ่ม task · `⏳` รอตอบ · `⌛` ยังค้างอยู่ที่ step เดิม · `💬` กำลังตอบ · `🔧` กำลังเรียก tool · `📊` สรุป token/เวลา · `✅` ผ่าน · `❌` ไม่ผ่าน
+
 ## ⚖️ Subagent ทั่วไป vs local-llm-plan-kit
 
 | ประเด็น | 🔀 Subagent ทั่วไป | 🤖 local-llm-plan-kit |

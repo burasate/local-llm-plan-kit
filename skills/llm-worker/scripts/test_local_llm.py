@@ -473,6 +473,11 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(tool.time_limit(self.config, plan, "P0.1"), 600)
         plan.tasks["P0.1"] += "\nเวลาคาด: 60\n"
         self.assertEqual(tool.time_limit(self.config, plan, "P0.1"), 240)
+        plan.tasks["P0.1"] += "\nStyle: script\n"
+        self.assertEqual(tool.time_limit(self.config, plan, "P0.1"), 180)
+        delta = plan.packet("P0.1", continued=True)
+        self.assertIn("Reminder: follow the Rules", delta)
+        self.assertNotIn("## Rules", delta)
 
     def test_model_gate(self):
         with self.assertRaises(tool.SetupError):
@@ -539,8 +544,8 @@ class ToolTest(unittest.TestCase):
         self.assertIn("cause_effect", tool.TYPES)
         ev_tool = json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": "bash", "state": {"input": {"command": "echo hi"}}}})
         ev_text = json.dumps({"type": "text", "part": {"text": "hello  world"}})
-        self.assertEqual(tool.summarize_event(ev_tool), "calling: bash echo hi")
-        self.assertEqual(tool.summarize_event(ev_text), "replying: hello world")
+        self.assertEqual(tool.summarize_event(ev_tool), "🔧 calling: bash echo hi")
+        self.assertEqual(tool.summarize_event(ev_text), "💬 replying: hello world")
 
     def test_lessons_recurring_error_and_style_comparison(self):
         base = {"plan": "p", "kind": "code", "model": "m", "mode": "work", "attempt": 1,

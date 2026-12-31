@@ -149,23 +149,26 @@ class Plan:
         intro = [line for line in clean(self.phases[task.split(".")[0]]) if not line.startswith("#")]
         return constants, intro
 
-    def packet(self, task, omit=None, body=None):
-        """Everything the model needs for one task, and nothing else."""
+    def packet(self, task, omit=None, body=None, continued=False):
+        """Everything the model needs for one task, or a short delta when continuing a session."""
         self.require(task)
-        omit = self.omitted(task) if omit is None else omit
-        # Only lines that are optional now can be left out, whatever an old diet.json says.
-        optional_constants, intro = self.optional_lines(task)
-        constants = [line for line in clean(self.section(4)) if line.startswith("|")][2:]
-        blocks = [
-            ("Rules", clean(self.section(2))),
-            ("Constants", [line for line in constants
-                           if line not in omit or line not in optional_constants]),
-            ("Before you start", [line for line in intro if line not in omit]),
-        ]
-        out = []
-        for title, lines in blocks:
-            if lines:
-                out += [f"## {title}", *lines, ""]
+        if continued:
+            out = ["Reminder: follow the Rules, Constants, and constraints already given in this session.", ""]
+        else:
+            omit = self.omitted(task) if omit is None else omit
+            # Only lines that are optional now can be left out, whatever an old diet.json says.
+            optional_constants, intro = self.optional_lines(task)
+            constants = [line for line in clean(self.section(4)) if line.startswith("|")][2:]
+            blocks = [
+                ("Rules", clean(self.section(2))),
+                ("Constants", [line for line in constants
+                               if line not in omit or line not in optional_constants]),
+                ("Before you start", [line for line in intro if line not in omit]),
+            ]
+            out = []
+            for title, lines in blocks:
+                if lines:
+                    out += [f"## {title}", *lines, ""]
         body = re.sub(r"<!--.*?-->", "", body or self.tasks[task], flags=re.S)
         body = check_plan.PREFLIGHT.sub("", check_plan.META.sub("", body)).strip()
         return "\n".join([*out, body]) + "\n"
@@ -252,11 +255,11 @@ def summarize_event(line):
         detail = state.get("input", "")
         if isinstance(detail, dict):
             detail = detail.get("command") or detail.get("path") or detail.get("filePath") or ""
-        return f"calling: {name} {str(detail)[:60]}".strip()
+        return f"🔧 calling: {name} {str(detail)[:60]}".strip()
     content = part.get("text") or event.get("text") or ""
     if isinstance(content, str) and content.strip():
         one_line = " ".join(content.split())
-        return f"replying: {one_line[:75]}"
+        return f"💬 replying: {one_line[:75]}"
     return ""
 
 
@@ -378,9 +381,14 @@ def stop_orphans(exe, folder):
 
 
 def time_limit(config, plan, task):
-    estimate = check_plan.task_info(plan.tasks[task])["estimate"]
-    limit = config["time_limit"]
-    return max(limit["min_sec"], limit["factor"] * estimate) if estimate else limit["default_sec"]
+    info = check_plan.task_info(plan.tasks[task])
+    estimate, limit = info["estimate"], config["time_limit"]
+    if not estimate:
+        return limit["default_sec"]
+    # shortcut: fixed 90s/3x ceiling for prebuilt scripts; add config keys if a heavy app needs tuning.
+    if info["style"] == "script":
+        return max(90, 3 * estimate)
+    return max(limit["min_sec"], limit["factor"] * estimate)
 
 
 def session_key(plan, task):
@@ -431,11 +439,11 @@ def call_model(config, model, role, message, cwd, attachment=None, limit=None, l
     def progress(seconds, status=""):
         tag = f"{label or role}  {seconds:3.0f}s/{limit}s"
         if not status:
-            print(f"[{tag}] waiting for {mname}...", flush=True)
+            print(f"[{tag}] ⏳ waiting for {mname}...", flush=True)
             return
         if status == last_printed[0]:
             idle = seconds - last_printed[1]
-            print(f"[{tag}] still waiting on last step (+{idle:.0f}s)", flush=True)
+            print(f"[{tag}] ⌛ still waiting on last step (+{idle:.0f}s)", flush=True)
             return
         last_printed[0], last_printed[1] = status, seconds
         print(f"[{tag}] {mname} {status}", flush=True)
@@ -1156,24 +1164,24 @@ def cmd_done(config, args):
     return 1
 
 
-def ask_worker(config, model, plan, task, packet, run, session_id=None):
+def ask_worker(config, model, plan, task, packet, run, session_id=None, fallback_packet=None):
     """One worker session. Stops on anything that makes the result impossible to trust."""
     state, digest = plan.state_path.read_bytes(), plan.digest()
     skey = session_key(plan, task)
     reply = call_model(config, model, "work", WORK_MESSAGE, plan.project(), packet,
                        limit=time_limit(config, plan, task), label=task, session_id=session_id)
     if session_id and reply.get("error") and not reply.get("out") and not reply.get("timeout"):
-        # Resuming a stale/missing session failed before output; retry once with a fresh session.
+        # Resuming a stale/missing session failed before output; retry once with a fresh session and full packet.
         print(f"WARN {task}: session {session_id} could not be resumed, starting fresh", flush=True)
         drop_session(plan, skey)
-        reply = call_model(config, model, "work", WORK_MESSAGE, plan.project(), packet,
+        reply = call_model(config, model, "work", WORK_MESSAGE, plan.project(), fallback_packet or packet,
                            limit=time_limit(config, plan, task), label=task, session_id=None)
     add_reply(run, reply)
     run["timeout"] = reply["timeout"]
     run["session"] = reply.get("session")
     run["in_peak"] = reply["in"]
     err_note = f" | err={reply['error']}" if reply["error"] else ""
-    print(f"  stats: {short_model(model)} | in={reply['in']} | out={reply['out']}"
+    print(f"  📊 stats: {short_model(model)} | in={reply['in']} | out={reply['out']}"
           f" | work={reply['work_sec']:.0f}s | wait={reply['sec'] - reply['work_sec']:.0f}s{err_note}", flush=True)
     tail_lines = [line.rstrip() for line in reply["text"].splitlines() if line.strip()][-5:]
     if tail_lines:
@@ -1227,17 +1235,21 @@ def work_task(config, model, plan, task):
         existing = load_sessions(plan).get(skey, {}).get("id") if skey and not attempt_state(plan, task)["count"] else None
         mode_note = f"continue {skey} -> {existing}" if existing else (f"fresh ({skey})" if skey else "fresh")
         print("------------------------------------", flush=True)
-        print(f"=== [{task}] model={short_model(model)} | attempt {attempt_state(plan, task)['count'] + 1}/{config['max_attempts']} | "
+        print(f"🚀 === [{task}] model={short_model(model)} | attempt {attempt_state(plan, task)['count'] + 1}/{config['max_attempts']} | "
               f"limit {time_limit(config, plan, task)}s | session={mode_note} ===", flush=True)
         idea = pick_idea(config, model, plan, task, run)
-        packet = plan.packet(task) + idea
+        full_packet = plan.packet(task) + idea
+        packet = (plan.packet(task, continued=True) + idea) if existing else full_packet
         guide = attempt_state(plan, task)["guide"]
-        ask_worker(config, model, plan, task, packet + (f"\n{guide}" if guide else ""), run, session_id=existing)
+        suffix = f"\n{guide}" if guide else ""
+        ask_worker(config, model, plan, task, packet + suffix, run,
+                   session_id=existing, fallback_packet=full_packet + suffix)
         if idea:
             refine_once(config, model, plan, task, packet, run)
         passed, text = settle(config, plan, task, run)
         note = " (after timeout; check succeeded)" if passed and run.get("timeout") else ""
-        print(f"[{'PASS' if passed else 'FAIL'} {task}{note}]", flush=True)
+        icon = "✅" if passed else "❌"
+        print(f"{icon} [{'PASS' if passed else 'FAIL'} {task}{note}]", flush=True)
         if passed:
             return run["id"]
         summary_lines = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("##")][-3:]
