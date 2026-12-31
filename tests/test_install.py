@@ -42,9 +42,9 @@ class InstallTest(unittest.TestCase):
 
     def install_with_own_statistics(self):
         self.run_install("--model", "acme/small")
-        config = json.loads(self.read("skills/run-local-plan/config.json"))
+        config = json.loads(self.read("skills/llm-worker/config.json"))
         config["ledger_dir"] = str(self.statistics)
-        self.write("skills/run-local-plan/config.json", json.dumps(config))
+        self.write("skills/llm-worker/config.json", json.dumps(config))
 
     def write(self, name, text):
         path = self.target / name
@@ -71,15 +71,15 @@ class InstallTest(unittest.TestCase):
         self.assertTrue(self.run_install("--status")["healthy"])
         self.assertIn("model: acme/small#low", self.read("agents/local-worker.md"))
         self.assertFalse(self.run_install()["changed"])
-        config = json.loads(self.read("skills/run-local-plan/config.json"))
+        config = json.loads(self.read("skills/llm-worker/config.json"))
         self.assertEqual(config["allowed_models"], ["acme/*"])
         config["max_attempts"] = 5
-        self.write("skills/run-local-plan/config.json", json.dumps(config))
+        self.write("skills/llm-worker/config.json", json.dumps(config))
         self.write("agents/local-worker.md", "edited")
         self.assertEqual(self.run_install("--status")["edited"], ["agents/local-worker.md"])
         backup = Path(self.run_install()["backup"])
         self.assertEqual((backup / "agents/local-worker.md").read_text(encoding="utf-8"), "edited")
-        self.assertEqual(json.loads(self.read("skills/run-local-plan/config.json"))["max_attempts"], 5)
+        self.assertEqual(json.loads(self.read("skills/llm-worker/config.json"))["max_attempts"], 5)
         self.assertTrue(self.run_install("--status")["healthy"])
 
     def test_change_model(self):
@@ -90,17 +90,65 @@ class InstallTest(unittest.TestCase):
 
     def test_update_removes_files_of_an_old_version(self):
         self.run_install("--model", "acme/small")
-        manifest = json.loads(self.read("skills/run-local-plan/install.json"))
-        manifest["files"]["skills/run-local-plan/old.py"] = "x"
-        self.write("skills/run-local-plan/install.json", json.dumps(manifest))
-        self.write("skills/run-local-plan/old.py", "old")
-        self.assertEqual(self.run_install()["remove"], ["skills/run-local-plan/old.py"])
-        self.assertFalse((self.target / "skills/run-local-plan/old.py").exists())
+        manifest = json.loads(self.read("skills/llm-worker/install.json"))
+        manifest["files"]["skills/llm-worker/old.py"] = "x"
+        self.write("skills/llm-worker/install.json", json.dumps(manifest))
+        self.write("skills/llm-worker/old.py", "old")
+        self.assertEqual(self.run_install()["remove"], ["skills/llm-worker/old.py"])
+        self.assertFalse((self.target / "skills/llm-worker/old.py").exists())
+
+    def make_old_install(self, manifest):
+        """Turn a fresh install into one from before the skills were renamed."""
+        self.install_with_own_statistics()
+        for new, old in (("llm-manager", "plan-for-local"), ("llm-worker", "run-local-plan")):
+            (self.target / "skills" / new).rename(self.target / "skills" / old)
+        for name in ("llm-manager", "llm-worker"):
+            (self.target / f"commands/{name}.md").unlink()
+        path = self.target / "skills/run-local-plan/install.json"
+        if not manifest:
+            path.unlink()
+            return
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text.replace("llm-manager", "plan-for-local").replace("llm-worker", "run-local-plan"))
+        data["files"] = {name: value for name, value in data["files"].items() if not name.startswith("commands/")}
+        path.write_text(json.dumps({**data, "version": "0.1.0"}), encoding="utf-8")
+
+    def test_update_from_the_old_names(self):
+        for manifest in (True, False):
+            with self.subTest(manifest=manifest):
+                self.make_old_install(manifest)
+                self.assertTrue(self.run_install("--status")["installed"])
+                self.write("skills/plan-for-local/mine.md", "mine")
+                result = self.run_install()
+                self.assertEqual(result["previous_version"], "0.1.0" if manifest else None)
+                config = json.loads(self.read("skills/llm-worker/config.json"))
+                self.assertEqual((config["model"], config["ledger_dir"]), ("acme/small", str(self.statistics)))
+                self.assertFalse((self.target / "skills/run-local-plan").exists())
+                self.assertEqual([p.name for p in (self.target / "skills/plan-for-local").iterdir()], ["mine.md"])
+                self.assertTrue((Path(result["backup"]) / "skills/run-local-plan/config.json").is_file())
+                self.assertTrue(self.run_install("--status")["healthy"])
+                (self.target / "skills/plan-for-local/mine.md").unlink()
+                (self.target / "skills/plan-for-local").rmdir()
+                self.run_install("--uninstall")
+                self.assertEqual(self.tree(), {})
+
+    def test_other_skill_with_an_old_name_is_not_touched(self):
+        self.write("skills/plan-for-local/SKILL.md", "someone else's")
+        self.run_install("--model", "acme/small")
+        self.assertEqual(self.read("skills/plan-for-local/SKILL.md"), "someone else's")
+
+    def test_skills_start_only_by_hand(self):
+        self.run_install("--model", "acme/small")
+        for name in ("llm-manager", "llm-worker"):
+            self.assertIn("opencode/autoinvoke: false", self.read(f"skills/{name}/SKILL.md"))
+            self.assertIn(f"`{name}`", self.read(f"commands/{name}.md"))
+        for path in (self.target / "agents").glob("*.md"):
+            self.assertIn("hidden: true", path.read_text(encoding="utf-8"))
 
     def test_failure_puts_everything_back(self):
         self.write("agents/mine.md", "mine")
         self.write("agents/local-exam.md", "someone else's file")
-        (self.target / "skills/run-local-plan/scripts/local_llm.py").mkdir(parents=True)  # cannot be replaced
+        (self.target / "skills/llm-worker/scripts/local_llm.py").mkdir(parents=True)  # cannot be replaced
         before = self.tree()
         self.assertIn("put back", self.run_install("--model", "acme/small", ok=False)["error"])
         self.assertEqual(self.tree(), before)
@@ -109,7 +157,7 @@ class InstallTest(unittest.TestCase):
         self.run_install("--model", "acme/small")
         outside = self.target.parent / "precious.txt"
         outside.write_text("keep", encoding="utf-8")
-        self.write("skills/run-local-plan/install.json", '{"files": {"../precious.txt": "x"}}')
+        self.write("skills/llm-worker/install.json", '{"files": {"../precious.txt": "x"}}')
         self.run_install("--uninstall", ok=False)
         self.assertTrue(outside.is_file())
 
@@ -145,7 +193,7 @@ class InstallTest(unittest.TestCase):
 
     def test_installed_agents_pass_the_check(self):
         self.run_install("--model", "acme/small")
-        scripts = self.target / "skills/run-local-plan/scripts"
+        scripts = self.target / "skills/llm-worker/scripts"
         code = ("import sys; sys.path.insert(0, sys.argv[1]); import local_llm as t\n"
                 "for n in ('exam','idea','worker','runner'): t.verify_agent('local-' + n, sys.argv[1])")
         run = subprocess.run([sys.executable, "-B", "-c", code, str(scripts)], capture_output=True, text=True)

@@ -38,7 +38,8 @@ Every command prints one JSON object. `"ok": false` means nothing was changed, a
 5. Run the command in the `doctor` field of the result. It is a list of words: program, then arguments.
    Every line must start with `PASS`.
 6. Report: version, model, backup folder if there is one, and how to start:
-   "Stay in Build and say: วางแผนให้โมเดลเล็กทำ ..." or "Plan this for the small model: ..."
+   "Stay in Build. `/llm-manager <job>` plans and locks, then `/llm-worker` lets the small model do it."
+   Both start only when the user calls them.
 
 ## Update
 

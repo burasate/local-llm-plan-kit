@@ -6,7 +6,7 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 
 > *English: A flagship model plans, your local LLM executes, and a script verifies every task. OpenCode 2 only. To install, open this folder in OpenCode and say: "Install this repo by following AGENT_INSTALL.md".*
 
-> ⚠️ **Experimental 0.1.0** ทดสอบบน Windows กับ sample project เท่านั้น local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
+> ⚠️ **Experimental 0.2.0** ทดสอบบน Windows กับ sample project เท่านั้น local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
 
 ## Why
 
@@ -44,9 +44,21 @@ python install.py --model provider/model
 
 ### 2. Prompt
 
-อยู่ใน Build mode เลือก flagship model แล้วสั่ง เช่น:
+เปิด project ของคุณใน Build mode เลือก flagship model แล้วเรียก 2 command นี้:
 
-> วางแผนให้โมเดลเล็กทำ: merge ไฟล์ CSV ใน data/ เป็น report เดียว ห้ามแก้ source file
+```text
+/llm-manager merge ไฟล์ CSV ใน data/ เป็น report เดียว ห้ามแก้ source file
+/llm-worker
+```
+
+| Command | ใครทำ | หน้าที่ |
+|---|---|---|
+| `/llm-manager <งาน>` | flagship | แตก task → exam → seal แล้วหยุด |
+| `/llm-worker [plan folder]` | local LLM | execute plan ที่ seal แล้ว script verify ทุก task |
+
+- **Manual only:** ถ้าไม่เรียก command session จะทำงานตามปกติ skill ไม่ auto-invoke
+- **รวดเดียวจบ:** `/llm-manager แล้วรันเลย: <งาน>`
+- **งานสำคัญ:** `/llm-manager เต็ม: <งาน>` ใช้ stress test ครบทุก round ส่วน default เป็น quick mode ที่ exam รอบเดียว
 
 ใส่ 3 อย่างนี้ใน prompt จะแทบไม่ถูกถามกลับ:
 
@@ -57,13 +69,15 @@ python install.py --model provider/model
 ## Workflow
 
 ```text
-Prompt ครั้งเดียว
+/llm-manager
    ↓
 PLAN      flagship สำรวจ environment → แตก task → ออก exam
    ↓
 EXAM      local LLM ทำ stress test ── fail → flagship แก้ plan
    ↓ pass
 SEAL      lock plan ด้วย hash แก้ทีหลังต้อง re-test
+   ↓
+/llm-worker
    ↓
 EXECUTE   local LLM ทำทีละ task ⇄ script verify
    ↓
@@ -127,7 +141,7 @@ Pass ทุก run แต่ sample size ยังเล็ก ตัวเล�
 ## CLI reference
 
 ปกติ flagship เรียกให้เอง ถ้าจะรันเอง tool อยู่ที่
-`~/.config/opencode/skills/run-local-plan/scripts/local_llm.py`
+`~/.config/opencode/skills/llm-worker/scripts/local_llm.py`
 
 ```text
 python -X utf8 local_llm.py doctor
@@ -147,7 +161,7 @@ python -X utf8 local_llm.py doctor
 
 ## Configuration
 
-แก้ที่ `~/.config/opencode/skills/run-local-plan/config.json` custom value ไม่หายเมื่อ update
+แก้ที่ `~/.config/opencode/skills/llm-worker/config.json` custom value ไม่หายเมื่อ update
 
 | Key | Default | ความหมาย |
 |---|---|---|
@@ -195,6 +209,8 @@ python install.py --uninstall --purge  uninstall พร้อมลบ ledger �
 
 ไฟล์ที่ถูก overwrite จะ backup ไว้ที่ `~/.config/opencode/backups/` ถ้า install fail กลางทางจะ rollback ให้ และไม่แตะ plan ใน project ของคุณ
 
+**Update จาก 0.1.0:** skill เปลี่ยนชื่อจาก `plan-for-local` และ `run-local-plan` installer ย้าย config ให้และลบโฟลเดอร์เก่าหลัง backup
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -214,8 +230,9 @@ AGENT_INSTALL.md         install guide สำหรับ agent
 install.py               install / update / uninstall
 config.example.json      default config
 agents/                  permission ของ local LLM แต่ละ role
-skills/plan-for-local/   planner skill + templates
-skills/run-local-plan/   executor skill + CLI
+commands/                /llm-manager และ /llm-worker
+skills/llm-manager/      planner skill + templates
+skills/llm-worker/       executor skill + CLI
 examples/lab/            sample plan 4 tasks + bench variants
 tests/                   installer tests
 ```
@@ -231,7 +248,7 @@ tests/                   installer tests
 
 ```text
 python -X utf8 -m unittest discover tests
-cd skills/run-local-plan/scripts
+cd skills/llm-worker/scripts
 python -X utf8 -m unittest test_local_llm
 ```
 

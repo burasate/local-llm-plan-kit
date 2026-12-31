@@ -1,6 +1,6 @@
 """Creative tasks: the planner fixes the direction, the model brings ideas, code decides.
 
-The direction is steps/<task>.creative.json. See creative.example.json in plan-for-local.
+The direction is steps/<task>.creative.json. See creative.example.json in llm-manager.
 """
 import json
 import re

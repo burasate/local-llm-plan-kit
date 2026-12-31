@@ -26,14 +26,17 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True  # keep the repo clean
-sys.path.insert(0, str(HERE / "skills" / "run-local-plan" / "scripts"))
+sys.path.insert(0, str(HERE / "skills" / "llm-worker" / "scripts"))
 import ledger  # noqa: E402
 import local_llm as tool  # noqa: E402
 
 VERSION = (HERE / "VERSION").read_text(encoding="utf-8").strip()
-SKILLS = ("plan-for-local", "run-local-plan")
-HOME = Path("skills/run-local-plan")
+SKILLS = ("llm-manager", "llm-worker")
+HOME = Path("skills/llm-worker")
 CONFIG, LOCK, MANIFEST = HOME / "config.json", HOME / "agents.lock.json", HOME / "install.json"
+# Names before 0.2.0. An update moves the settings and removes the old folders.
+OLD_SKILLS = {"llm-manager": "plan-for-local", "llm-worker": "run-local-plan"}
+OLD_HOME = Path("skills/run-local-plan")
 
 
 class InstallError(Exception):
@@ -96,6 +99,7 @@ def list_models():
 def kit_files():
     """Return {relative path: source file}. Generated files are not included."""
     files = {Path("agents") / path.name: path for path in sorted((HERE / "agents").glob("local-*.md"))}
+    files.update({Path("commands") / path.name: path for path in sorted((HERE / "commands").glob("llm-*.md"))})
     for skill in SKILLS:
         for path in sorted((HERE / "skills" / skill).rglob("*")):
             relative = path.relative_to(HERE)
@@ -104,9 +108,28 @@ def kit_files():
     return files
 
 
+def installed_json(target, path):
+    """Read a file of the installed kit, also when it still has the old folder name."""
+    return read_json(target / path) or read_json(target / OLD_HOME / path.name)
+
+
+def old_paths(target):
+    """Files that a version before 0.2.0 left under the old skill names."""
+    if not any((target / OLD_HOME / path.name).is_file() for path in (CONFIG, LOCK, MANIFEST)):
+        return []  # a folder with this name that is not ours
+    names = [Path(name) for name in read_json(target / OLD_HOME / MANIFEST.name).get("files", {})]
+    if not names:  # the first versions had no manifest
+        names = [Path("skills", OLD_SKILLS[path.parts[1]], *path.parts[2:])
+                 for path in kit_files() if path.parts[0] == "skills"]
+    if any(path.is_absolute() or ".." in path.parts for path in names):
+        raise InstallError("the old install.json was edited: a path leaves the config folder")
+    names += [OLD_HOME / path.name for path in (CONFIG, LOCK, MANIFEST)]
+    return [path for path in dict.fromkeys(names) if path.parts[0] == "skills" and (target / path).is_file()]
+
+
 def build(target, model):
     """Return (settings, {relative path: bytes}) for this version."""
-    own = read_json(target / CONFIG)
+    own = installed_json(target, CONFIG)
     config = merge(read_json(HERE / "config.example.json"), own)
     if model:
         if model.split("#")[0] not in list_models():
@@ -136,14 +159,15 @@ def installed_paths(target):
     names = [Path(name) for name in read_json(target / MANIFEST).get("files", {})]
     if any(path.is_absolute() or ".." in path.parts for path in names):
         raise InstallError(f"{MANIFEST.as_posix()} was edited: a path leaves the config folder")
-    return [path for path in dict.fromkeys([*(names or kit_files()), CONFIG, LOCK, MANIFEST])
+    return [path for path in dict.fromkeys([*(names or kit_files()), CONFIG, LOCK, MANIFEST, *old_paths(target)])
             if (target / path).is_file()]
 
 
 def refuse_while_running(target):
-    if not (target / CONFIG).is_file():
+    config = installed_json(target, CONFIG)
+    if not config:
         return  # not installed here, so nothing here can be running
-    folder = ledger.shared_dir(read_json(target / CONFIG)) / "running"
+    folder = ledger.shared_dir(config) / "running"
     for path in folder.glob("ses_*.json"):
         pid = read_json(path).get("pid")
         if isinstance(pid, int) and tool.is_running(pid):
@@ -186,8 +210,10 @@ def apply(target, write, remove):
 
 def clean_folders(target):
     """Remove folders of the kit that are empty now. Files that the user added stay."""
-    for skill in SKILLS:
+    for skill in [*SKILLS, *OLD_SKILLS.values()]:
         root = target / "skills" / skill
+        if not root.is_dir():
+            continue
         shutil.rmtree(root / "scripts" / "__pycache__", ignore_errors=True)
         for folder in [*sorted((p for p in root.rglob("*") if p.is_dir()), reverse=True), root]:
             if folder.is_dir() and not any(folder.iterdir()):
@@ -198,12 +224,14 @@ def clean_folders(target):
 
 def install(target, model, dry_run):
     refuse_while_running(target)
-    before = read_json(target / MANIFEST).get("version")
+    before = installed_json(target, MANIFEST).get("version")
     config, files = build(target, model)
     write = {path: data for path, data in files.items()
              if not (target / path).is_file() or (target / path).read_bytes() != data}
     known = read_json(target / MANIFEST).get("files", {})
-    remove = [path for path in installed_paths(target) if path.as_posix() in known and path not in files]
+    old = old_paths(target)
+    remove = [path for path in installed_paths(target)
+              if (path.as_posix() in known or path in old) and path not in files]
     result = {"action": "install", "version": VERSION, "previous_version": before, "model": config["model"],
               "allowed_models": config["allowed_models"], "target": str(target),
               "add": [p.as_posix() for p in write if not (target / p).is_file()],
@@ -219,7 +247,7 @@ def install(target, model, dry_run):
 
 def uninstall(target, purge, dry_run):
     refuse_while_running(target)
-    config = read_json(target / CONFIG)
+    config = installed_json(target, CONFIG)
     paths = installed_paths(target)
     result = {"action": "uninstall", "target": str(target), "remove": [p.as_posix() for p in paths],
               "backup": None, "changed": False}
@@ -245,8 +273,8 @@ def uninstall(target, purge, dry_run):
 
 
 def status(target):
-    manifest = read_json(target / MANIFEST)
-    config = read_json(target / CONFIG)
+    manifest = installed_json(target, MANIFEST)
+    config = installed_json(target, CONFIG)
     files = manifest.get("files", {})
     edited = [name for name, value in files.items()
               if (target / name).is_file() and digest((target / name).read_bytes()) != value]

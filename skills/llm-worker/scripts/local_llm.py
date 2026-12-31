@@ -6,7 +6,7 @@ Standard library only. Settings are in ../config.json.
   python -X utf8 local_llm.py ping
   python -X utf8 local_llm.py packet  <plan> P1.2
   python -X utf8 local_llm.py exam    <plan> <exam.json> [--task P1.2]
-  python -X utf8 local_llm.py stress  <plan> <exam.json> [--final]
+  python -X utf8 local_llm.py stress  <plan> <exam.json> [--final] [--quick]
   python -X utf8 local_llm.py diet    <plan> <exam.json> P1.2
   python -X utf8 local_llm.py seal    <plan> [--project DIR] [--untested]
   python -X utf8 local_llm.py status  <plan>
@@ -264,7 +264,7 @@ def agent_hash(text):
 def verify_agent(name, cwd, home=None):
     """The agent file holds the model's permissions, so never run without the installed one."""
     home = home or CONFIG.parents[2]
-    lock = load_json(home / "skills" / "run-local-plan" / "agents.lock.json", {})
+    lock = load_json(home / "skills" / "llm-worker" / "agents.lock.json", {})
     path = home / "agents" / f"{name}.md"
     if name not in lock or not path.is_file():
         raise SetupError(f"agent {name} is not installed. Run install.py")
@@ -885,12 +885,12 @@ def cmd_stress(config, args):
         print(f"WARN no questions for: {', '.join(untested)}")
     model = pick_model(config, args.model)
     digest = plan.digest()
-    # Never fewer rounds than configured, because the result can unlock the seal.
-    repeat = max(args.repeat or 0, config["exam"]["stress_repeat"])
+    # Fewer rounds than configured only on request, because the result can unlock the seal.
+    repeat = max(args.repeat or 0, 1 if args.quick else config["exam"]["stress_repeat"])
     passed, biggest, _ = run_exam(config, model, plan, questions, repeat)
     if args.final:
         save_json(plan.meta / "stress.json",
-                  {"digest": digest, "passed": passed, "model": model, "largest_input": biggest,
+                  {"digest": digest, "passed": passed, "model": model, "largest_input": biggest, "rounds": repeat,
                    "untested": untested, "at": datetime.now().isoformat(timespec="seconds")})
     return 0 if passed else 1
 
@@ -962,7 +962,7 @@ def cmd_seal(config, args):
               {"digest": digest, "project": str(project), "tested": tested,
                "model": stress.get("model") if tested else None,
                "at": datetime.now().isoformat(timespec="seconds")})
-    print(f"SEALED {len(rows)} tasks, {'tested' if tested else 'NOT TESTED'}, project {project}")
+    print(f"SEALED {len(rows)} tasks, {'tested, rounds: ' + str(stress.get('rounds', '?')) if tested else 'NOT TESTED'}, project {project}")
     if tested and stress.get("untested"):
         print(f"WARN no exam questions for: {', '.join(stress['untested'])}")
     return 0
@@ -1338,8 +1338,9 @@ def build_parser():
     add("ping", cmd_ping, model=True)
     add("packet", cmd_packet, "plan", "task")
     add("exam", cmd_exam, "plan", "exam", model=True, repeat=True).add_argument("--task")
-    add("stress", cmd_stress, "plan", "exam", model=True, repeat=True).add_argument(
-        "--final", action="store_true", help="also use the reserve bank; needed for seal")
+    stress = add("stress", cmd_stress, "plan", "exam", model=True, repeat=True)
+    stress.add_argument("--final", action="store_true", help="also use the reserve bank; needed for seal")
+    stress.add_argument("--quick", action="store_true", help="one round instead of stress_repeat")
     add("diet", cmd_diet, "plan", "exam", "task", model=True, repeat=True)
     seal = add("seal", cmd_seal, "plan")
     seal.add_argument("--project", help="folder where the work happens (default: plan folder)")

@@ -1,14 +1,25 @@
 ---
-name: plan-for-local
-description: Break any job down into a STATE.md plan that a small local LLM can execute, then examine, stress test, seal and run it through opencode. For flagship models only - Claude, Codex, Gemini 4. Use when the user wants an implementation plan, task breakdown, STATE.md, local model handoff, or says แตกงาน, เบรคดาวน์แผน, วางแผนให้โมเดลเล็กทำ, สอบโมเดลเล็ก.
+name: llm-manager
+metadata:
+  opencode/autoinvoke: false # starts only when the user calls it
+description: Plan a job for the small local model - break it into tasks, prepare scripts, examine the model and seal the plan. For flagship models only. Started by the user with /llm-manager.
 ---
 
-# plan-for-local
+# llm-manager
 
 **หลักการ:** ผู้วางแผนเป็นคนทดลอง ผู้ลงมือไม่ต้องทดลอง ทุกอย่างที่ต้องเดาหน้างานต้องมีคำตอบหรือทางสำรองในแผน
 
-**ทำต่อเนื่องจนจบ:** คำสั่งเดียวของผู้ใช้ครอบคลุม วางแผน → สอบ → ล็อก → `work --all` → ตรวจ → รายงานครั้งเดียว ห้ามหยุดถามระหว่างขั้น ห้ามบอกให้ผู้ใช้สลับ agent
-หยุดหลังขั้น 7 เฉพาะเมื่อผู้ใช้ขอแค่แผน หรืออยู่ใน Plan mode
+**จบที่แผนล็อกแล้ว:** วางแผน → สอบ → `seal` → รายงานสั้นๆ และบอกผู้ใช้ให้เรียก `/llm-worker` ห้ามหยุดถามระหว่างขั้น
+ทำขั้น 8 ต่อทันทีเฉพาะเมื่อผู้ใช้บอกให้ลงมือด้วย เช่น "แล้วรันเลย"
+
+**โหมดเร็วเป็นค่าเริ่มต้น:** ใช้โหมดเต็มเมื่อผู้ใช้พิมพ์ "เต็ม" หรือ "full" หรืองานย้อนกลับไม่ได้
+
+| | เร็ว | เต็ม |
+|---|---|---|
+| จำนวน task | น้อยที่สุดที่ยังตรวจแยกกันได้ | ตามขั้น 4 |
+| วิธีเขียน | `script` ก่อนเสมอ | `script` → `skeleton` → `steps` |
+| สอบ | `stress --final --quick` รอบเดียว | ครบทุกข้อในขั้น 7 |
+| `diet`, `bench` | ข้าม | ใช้เมื่อคุ้ม |
 
 คุณสร้างแผน สอบ และสั่งงาน ให้โมเดลเล็กเป็นผู้ลงมือ ใช้ภาษาเดียวกับผู้ใช้ในไฟล์ที่สร้าง
 
@@ -22,7 +33,7 @@ description: Break any job down into a STATE.md plan that a small local LLM can 
 
 ## เครื่องมือ
 
-`TOOL` = `../run-local-plan/scripts/local_llm.py` นับจากโฟลเดอร์ของสกิลนี้ ใช้ path เต็ม
+`TOOL` = `../llm-worker/scripts/local_llm.py` นับจากโฟลเดอร์ของสกิลนี้ ใช้ path เต็ม
 `PLAN` = โฟลเดอร์ที่มี `STATE.md`
 
 | คำสั่ง (`python -X utf8 TOOL ...`) | ใช้ทำอะไร |
@@ -31,7 +42,7 @@ description: Break any job down into a STATE.md plan that a small local LLM can 
 | `ping` | ตรวจการเชื่อมต่อและ token ตั้งต้น |
 | `packet PLAN P1.2` | ดูข้อความที่โมเดลเล็กจะเห็นจริง |
 | `exam PLAN exam.json [--task P1.2]` | สอบเร็วระหว่างแก้แผน |
-| `stress PLAN exam.json [--final]` | สอบครบทุกประเภทหลายรอบ |
+| `stress PLAN exam.json [--final] [--quick]` | สอบครบทุกประเภทหลายรอบ `--quick` คือรอบเดียว |
 | `diet PLAN exam.json P1.2` | ตัดบรรทัดที่ไม่จำเป็นออกจาก packet |
 | `seal PLAN --project DIR` | ล็อกแผนให้พร้อมลงมือ |
 | `work PLAN [P1.2 \| --all]` | ให้โมเดลเล็กทำ แล้วสคริปต์ตรวจผล |
@@ -42,7 +53,7 @@ description: Break any job down into a STATE.md plan that a small local LLM can 
 | `idea PLAN P1.2 [--diagram]` | ลองขั้นไอเดียของงานสร้างสรรค์ หรือวาดผังการตัดสินใจ |
 | `review PLAN P1.2 accept` หรือ `redo --note "..."` | บันทึกคำตัดสินของผู้ใช้ต่องานสร้างสรรค์ |
 
-ค่าโมเดล งบ token และจำนวนรอบอยู่ใน `../run-local-plan/config.json`
+ค่าโมเดล งบ token และจำนวนรอบอยู่ใน `../llm-worker/config.json`
 exit code: 0 ผ่าน, 1 ไม่ผ่าน, 2 ตั้งค่าผิด, 3 ติดบล็อก
 
 ## ขั้น 1 — ถามผู้ใช้
@@ -151,7 +162,7 @@ exit code: 0 ผ่าน, 1 ไม่ผ่าน, 2 ตั้งค่าผ�
 
 งานที่ผ่านจะเป็น `[~]` และ task ถัดไปทำต่อได้ทันที รวมผลงาน `[~]` ให้ผู้ใช้ดูครั้งเดียวตอนรายงาน `idea --diagram` ใช้เมื่อผู้ใช้อยากเห็นผัง
 
-ตรวจ: `python -X utf8 ../run-local-plan/scripts/check_plan.py PLAN` แก้จน `ERROR` เป็น 0
+ตรวจ: `python -X utf8 ../llm-worker/scripts/check_plan.py PLAN` แก้จน `ERROR` เป็น 0
 
 ## ขั้น 6 — ออกข้อสอบ
 
@@ -174,6 +185,10 @@ exit code: 0 ผ่าน, 1 ไม่ผ่าน, 2 ตั้งค่าผ�
 
 ## ขั้น 7 — สอบและล็อก
 
+**โหมดเร็ว:** `doctor` → `stress --final --quick` → `seal` ถ้าไม่ผ่าน แก้แผนเฉพาะจุดแล้วเขียนข้อ `reserve` ใหม่ก่อนสอบอีกครั้ง
+
+**โหมดเต็ม:**
+
 1. `doctor` ถ้าไม่ผ่าน ให้บอกผู้ใช้ข้อที่ขึ้น `FAIL`
 2. `exam` ข้อที่ผิด: แก้แผน ไม่ใช่ทำข้อสอบให้ง่ายลง แก้ข้อสอบได้เฉพาะเมื่อเฉลยหรือคำถามผิดจริง
 3. `stress`
@@ -193,11 +208,11 @@ exit code: 0 ผ่าน, 1 ไม่ผ่าน, 2 ตั้งค่าผ�
 4. รัน `bench` โดยไม่มีงานอื่นใช้โมเดลอยู่ แบบที่พลาด 1 ครั้งตกทันที ทุกแบบรัน 2 รอบ แล้ว 2 แบบที่เร็วสุดรันต่อจนครบ 5 รอบ
 5. ใส่แบบที่ชนะใน `steps/` แล้วสอบและล็อกใหม่ ถ้าขึ้น `too close to call` ให้เลือกแบบที่คุณเตรียมง่ายกว่า
 
-## ขั้น 8 — ส่งมอบหรือสั่งลงมือ
+## ขั้น 8 — ลงมือ (เมื่อผู้ใช้สั่ง หรือเรียกมาจาก `llm-worker`)
 
-รัน `work PLAN --all` ต่อจาก `seal` ทันที จบแล้วเปิดดูผลลัพธ์จริงอย่างน้อย 1 task ต่อ phase
+รัน `work PLAN --all` จบแล้วเปิดดูผลลัพธ์จริงอย่างน้อย 1 task ต่อ phase
 
-ถ้า `BLOCKED`: ซ่อมเองโดยไม่ต้องถาม อ่าน `BLOCKED.md` → แก้เฉพาะ task นั้น → `stress --final` → `seal` → `unblock` → `work --all`
+ถ้า `BLOCKED`: ซ่อมเองโดยไม่ต้องถาม อ่าน `BLOCKED.md` → แก้เฉพาะ task นั้น → `stress --final` (โหมดเร็วเพิ่ม `--quick`) → `seal` → `unblock` → `work --all`
 สคริปต์ให้ซ่อมได้ 2 รอบต่อ task
 
 หยุดถามผู้ใช้เฉพาะ 3 กรณี:

@@ -1,6 +1,7 @@
 ---
-description: Runs a sealed STATE.md plan on the local model with the run-local-plan skill. Give it the plan folder.
+description: Runs a sealed STATE.md plan on the local model with the llm-worker skill. Give it the plan folder.
 mode: subagent
+hidden: true
 model: {{MODEL}}
 permissions:
   - action: "*"
@@ -34,10 +35,10 @@ permissions:
     resource: "*.local_llm/*"
     effect: deny
   - action: skill
-    resource: run-local-plan
+    resource: llm-worker
     effect: allow
   - action: external_directory
-    resource: "~/.config/opencode/skills/run-local-plan/*"
+    resource: "~/.config/opencode/skills/llm-worker/*"
     effect: allow
   - action: edit
     resource: "~/.config/opencode/*"
@@ -110,7 +111,7 @@ permissions:
     effect: deny
 ---
 
-Load the skill run-local-plan first and follow its loop.
+Load the skill llm-worker first and follow its section "สำหรับ local-runner".
 Execute each task exactly as written.
 
 - Do the numbered steps in order. Do not add, skip, or change steps.

@@ -355,7 +355,7 @@ class ToolTest(unittest.TestCase):
         project.mkdir()
         with self.assertRaisesRegex(tool.SetupError, "not installed"):
             tool.verify_agent("local-worker", project, home)
-        tool.save_json(home / "skills/run-local-plan/agents.lock.json", {"local-worker": tool.agent_hash(text)})
+        tool.save_json(home / "skills/llm-worker/agents.lock.json", {"local-worker": tool.agent_hash(text)})
         agent = home / "agents/local-worker.md"
         agent.write_bytes(text.replace("\n", "\r\n").encode())  # line endings do not matter
         tool.verify_agent("local-worker", project, home)
@@ -450,6 +450,22 @@ class ToolTest(unittest.TestCase):
         rows = [{**row, "run": str(n)} for n in range(5)]
         self.assertEqual(ledger.lessons(rows, 3), [])
         self.assertIn("P0.1", ledger.report(rows, True))
+
+    def test_quick_stress_is_one_round_and_can_seal(self):
+        questions = [{"id": kind, "type": kind, "task": "P0.1", "bank": "reserve"} for kind in tool.TYPES]
+        rounds = []
+
+        def exam(config, model, plan, questions, repeat, *_, **__):
+            rounds.append(repeat)
+            return True, 100, []
+
+        with mock.patch.object(tool, "load_exam", return_value=questions), mock.patch.object(tool, "run_exam", exam):
+            for quick in (False, True):
+                self.run_command(tool.cmd_stress, exam="x", final=True, repeat=None, quick=quick)
+        self.assertEqual(rounds, [self.config["exam"]["stress_repeat"], 1])
+        code, out = self.run_command(tool.cmd_seal, untested=False)
+        self.assertEqual(code, 0)
+        self.assertIn("rounds: 1", out)
 
     def test_time_limit(self):
         plan = tool.Plan(self.root)

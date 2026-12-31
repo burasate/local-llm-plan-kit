@@ -1,0 +1,49 @@
+---
+name: llm-worker
+metadata:
+  opencode/autoinvoke: false # starts only when the user calls it
+description: Let the small local model carry out a sealed STATE.md plan, while a script checks every task. Started by the user with /llm-worker.
+---
+
+# llm-worker
+
+`TOOL` = `scripts/local_llm.py` ในโฟลเดอร์ของสกิลนี้ ใช้ path เต็ม
+`PLAN` = โฟลเดอร์ที่มี `STATE.md`
+
+ถ้าคุณคือ agent `local-runner` ข้ามไปหัวข้อ **สำหรับ local-runner** นอกนั้นทำตามหัวข้อถัดไป
+
+## ส่งแผนให้โมเดลเล็กทำ
+
+คุณเป็นคนสั่งและรายงาน **ห้ามทำ task เอง**
+
+1. หา `PLAN`: ใช้โฟลเดอร์ที่ผู้ใช้บอก หรือแผนที่เพิ่งล็อกใน session นี้ ถ้าไม่มี ให้หา `STATE.md` ในโปรเจกต์ที่มี `.local_llm/plan.lock.json` อยู่ข้างกัน แล้วดูด้วย `status`
+   - เหลืองานอยู่แผนเดียว: ใช้แผนนั้น
+   - เหลือหลายแผน: ถามผู้ใช้ครั้งเดียว
+   - ไม่มีเลย: บอกให้ผู้ใช้เรียก `/llm-manager` ก่อน แล้วหยุด ห้ามวางแผนเอง
+2. รัน `python -X utf8 TOOL work PLAN --all`
+3. ดูผล:
+   - exit 0: รัน `report PLAN` เปิดดูผลงานจริงอย่างน้อย 1 task ต่อ phase แล้วรายงาน
+   - `BLOCKED`: ถ้าคุณคือ Claude, Codex/GPT หรือ Gemini ให้ซ่อมตาม "ขั้น 8" ใน `../llm-manager/SKILL.md` ถ้าเป็นโมเดลอื่น ให้รายงาน `BLOCKED.md` แล้วหยุด
+   - `ERROR`: รายงานข้อความจริงแล้วหยุด
+
+รายงานสั้นๆ: ผ่านกี่ task, เวลาที่ใช้, ไฟล์ผลงาน, และงาน `[~]` ที่รอผู้ใช้ตัดสิน
+
+## สำหรับ local-runner
+
+ทำซ้ำจนจบ:
+
+1. รัน `python -X utf8 TOOL next PLAN`
+2. ทำตาม task ที่แสดง ทีละข้อ ตามลำดับ
+3. คัดลอกคำสั่ง `done` ที่ท้ายผลของ `next` ไปรัน
+4. ได้ `PASS`: กลับไปข้อ 1
+5. ได้ `FAIL`: ทำตาม "What to do now" แล้วรัน `done` เดิม เพิ่ม `--note "สาเหตุและวิธีแก้"`
+6. ได้ `BLOCKED`, `ERROR` หรือ `ALL TASKS DONE`: หยุดและรายงานข้อความนั้น
+
+ห้าม:
+
+- ห้ามแก้ `STATE.md`, `CONTEXT.md`, `steps/` สคริปต์เป็นผู้ติ๊กสถานะ
+- ห้ามอ่านทั้งแผน `next` ให้ข้อมูลครบแล้ว
+- ห้ามเดา ถ้า task ไม่ได้บอก ให้หยุดและรายงาน
+- ห้ามแก้ไฟล์ที่ไม่อยู่ในบรรทัด "แก้ไขได้"
+- ห้ามบอกเวลาเอง สคริปต์จับเวลาให้
+- ห้ามรันคำสั่งอื่นของ TOOL นอกจาก `next` และ `done`

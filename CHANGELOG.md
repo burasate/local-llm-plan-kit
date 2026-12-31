@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.1.0 (ยังไม่ปล่อย)
+## 0.2.0
+
+- เปลี่ยนชื่อสกิล: `plan-for-local` → `llm-manager`, `run-local-plan` → `llm-worker` ตัวติดตั้งย้ายค่าเดิมให้
+- เพิ่ม `/llm-manager` และ `/llm-worker` ทำงานเฉพาะเมื่อผู้ใช้เรียก
+- `llm-manager` จบที่แผนล็อกแล้ว `llm-worker` เป็นตัวสั่งลงมือ
+- โหมดเร็วเป็นค่าเริ่มต้น: `stress --final --quick` สอบรอบเดียว
+
+## 0.1.0
 
 - แยกสกิลวางแผน (`plan-for-local`) กับลงมือ (`run-local-plan`)
 - `local_llm.py`: สอบ, stress test, ลด context, ล็อกแผน, ลงมือ, ตรวจผล
