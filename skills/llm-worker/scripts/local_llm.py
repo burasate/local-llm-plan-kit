@@ -53,7 +53,9 @@ TAIL = 1500  # characters of command output kept for reports and retries
 PROGRESS_EVERY = 15  # seconds
 REFINE_BACKUP = 50_000_000  # bytes
 PING = "Packet: the status is READY. Question: what is the status?"
-WORK_MESSAGE = "Do the task in the attached file now. Then report the result in at most 5 lines."
+WORK_MESSAGE = ("Do the task in the attached file step by step. Use short single-step tool calls and write "
+                "one brief line before each call stating what you are doing and why. Do not overthink "
+                "before acting. When done, report the result in at most 5 lines.")
 
 
 class SetupError(Exception):

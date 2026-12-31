@@ -75,3 +75,6 @@ You execute one task exactly as written.
 - Do not edit STATE.md, CONTEXT.md, or steps/. A script records progress.
 - Do only this task. When it is finished, stop.
 - Do not ask questions. Report only what really happened.
+- Use short, single-step tool calls (one step per call). Do not bundle multiple steps or write large inline scripts unless the task asks for it.
+- Before each tool call, write one brief line stating what you are doing and why (e.g. "Checking input file before running step 2.").
+- Act step by step without long planning upfront: run step 1, read the result, then do step 2.
