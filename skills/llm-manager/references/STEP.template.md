@@ -1,59 +1,68 @@
-# P{{n}} — {{ชื่อ phase}}
+# P{{n}} — {{Phase Name}}
 
-ต้องมีอยู่แล้ว: {{ไฟล์จาก phase ก่อน}}
-{{ความรู้ที่ต้องใช้ บรรทัดละ 1 ข้อ ไม่เกิน 5 บรรทัด}}
+Required beforehand: {{Files from previous phases}}
+{{Knowledge needed, one bullet per line, max 5 lines}}
 
-## P{{n}}.1 {{กริยา + สิ่งเดียว}}
+## P{{n}}.1 {{Verb + single action}}
 
-ชนิด: {{setup, transform, code, check หรือ creative}}
-รูปแบบ: {{steps, skeleton หรือ script}}
-เวลาคาด: {{วินาที}}
+Kind: {{setup, transform, code, check or creative}}
+Style: {{steps, skeleton or script}}
+Estimate: {{seconds}}
+Polish rounds: {{0, 1 or 2 (based on risk from learn)}}
 session: fresh
-แก้ไขได้: `{{path หรือ glob}}`, `{{path}}`
+May change: `{{path or glob}}`, `{{path}}`
 
-เช็กก่อน:
+Preflight:
 ```text
-{{คำสั่งที่ exit 0 เมื่อข้อมูลนำเข้าตรงตามแผน ใส่ทุก task ที่พึ่งข้อมูลนำเข้าเพื่อ fail เร็วถ้าของไม่พร้อม}}
+{{Command that exits 0 when inputs and real state match the plan; include on every task with inputs to fail fast}}
 ```
 
-ใช้:
-- ไฟล์นำเข้า: {{path และชื่อช่องที่อ่าน พร้อม task ที่สร้าง}}
-- ฟังก์ชัน: {{ชื่อไฟล์.ชื่อฟังก์ชัน(พารามิเตอร์) หรือ ไม่มี}}
-- ค่าคงที่: {{ชื่อ = ค่า และอ่านจากไฟล์ไหน}}
+Uses:
+- Input files: {{path and fields read, plus the task that created them}}
+- Pre-state required: {{e.g. 3 real lights exist in the Maya scene, not just a JSON file}}
+- Prepared snippets / tools: {{path in tools/ and function(params), or none}}
+- Verified API / flags: {{flags/signatures actually probed; do not let the small model guess}}
+- Constants: {{name = value and source file}}
 
-ทำ:
-1. {{การกระทำเดียว พร้อม path เต็ม}}
-2. {{การกระทำเดียว}}
+Do:
+1. {{Single action with full path}}
+2. {{Single action}}
 
-รัน:
+Run:
 ```text
-{{คำสั่งเต็ม}}
+{{Full command}}
 ```
 
-ตรวจ:
+Check:
 ```text
-{{คำสั่งที่พิมพ์ค่าให้เทียบ}}
+{{Command that prints a value to compare}}
 ```
 
-ต้องได้: `{{ค่า}}`
+Expected: `{{value}}`
 
-ถ้าไม่ผ่าน:
-1. {{อาการ}}: {{วิธีแก้}}
-2. {{ทางสำรอง}}
+If it fails:
+1. {{Symptom}}: {{Fix}}
+2. {{Fallback}}
+
+Double Check (after the small model claims the first pass succeeded):
+- Check question: {{Specific question prepared in advance, e.g. "Do the 3 lights exist in the Maya scene, or only in JSON?"}}
+- Detailed observation: {{Known pitfall or edge case to inspect closely}}
+- If a fix is still needed: polish **one final time**, then re-run `Check:` to close the task.
 
 <!--
-สคริปต์รันคำสั่ง "ตรวจ" เองจาก root ของโปรเจกต์ (PowerShell บน Windows, sh บนระบบอื่น)
-ผ่านเมื่อ exit code เป็น 0 และ "ต้องได้" ตรงตามรูปแบบใดรูปแบบหนึ่ง:
-  `30721 517`     มีบรรทัดหนึ่งเท่ากับค่านี้ทั้งบรรทัด
-  `500..520`      บรรทัดสุดท้ายเป็นตัวเลขในช่วงนี้
-  `re:^OK \d+$`   ตรงกับ regular expression
+The script runs the "Check" command from the project root (PowerShell on Windows, sh elsewhere).
+It passes when exit code is 0 and "Expected" matches one of:
+  `30721 517`     one line equals this exact string
+  `500..520`      the last line is a number in this range
+  `re:^OK \d+$`   matches this regular expression
 
-ตัวอย่างไม่ดี:  "ประมวลผลไฟล์ให้เหมาะสม แล้วตรวจว่าถูกต้อง"
-ตัวอย่างดี:    "รัน tools/01_index.py 104" ต้องได้ `30721 517`
+Bad example:  "Process the file appropriately and verify it is correct"
+Good example: "Run tools/01_index.py 104" Expected `30721 517`
 
-โมเดลไม่เห็น ชนิด, รูปแบบ, เวลาคาด และบล็อก เช็กก่อน สคริปต์ใช้เอง
-แก้ไขได้: `*` แทนได้หลายโฟลเดอร์ เช่น `out/*` รวม out/a/b.txt
+The model never sees Kind, Style, Estimate, session, or the Preflight block; the script uses them.
+May change: `*` matches nested paths, e.g. `out/*` includes out/a/b.txt.
 
-งานรันนาน: ใส่ทั้งคำสั่งเริ่มแบบ background และคำสั่งรอที่จบใน 2 นาที
-โค้ด:       ระบุชื่อฟังก์ชัน พารามิเตอร์ ค่าที่คืน และโครงของส่วนที่พลาดง่าย
+Long-running jobs: include both the background start command and a wait command that finishes within 2 minutes.
+Code:              specify function name, parameters, return value, and the structure of error-prone parts.
+Check tasks:       Kind: check must produce a proof artifact (image/report), self-review PASS/FAIL against the validator, and polish up to 2 rounds.
 -->

@@ -16,7 +16,7 @@ HEAD = re.compile(r"^## (P\d+\.\d+)\b", re.M)
 FENCE = re.compile(r"^[ \t]*```(\w*)[^\n]*\n(.*?)^[ \t]*```", re.M | re.S)
 VAGUE = ["เหมาะสม", "ตามสมควร", "ถ้าจำเป็น", "ปรับให้ดี", "ลองดู", "etc.", "appropriate", "as needed"]
 LIMITS = {"STATE.md": 7000, "CONTEXT.md": 7000}
-STEP_LIMIT = 6500
+STEP_LIMIT = 12000
 CHECK = re.compile(r"^(?:ตรวจ|Check):[ \t]*\n+[ \t]*```\w*[^\n]*\n(.*?)^[ \t]*```", re.M | re.S)
 PREFLIGHT = re.compile(r"^(?:เช็กก่อน|Preflight):[ \t]*\n+[ \t]*```\w*[^\n]*\n(.*?)^[ \t]*```[^\n]*\n?", re.M | re.S)
 EXPECTED = re.compile(r"^(?:ต้องได้|Expected):[ \t]*`([^`\n]+)`", re.M)
@@ -132,6 +132,7 @@ def check(folder):
 
     heads = []
     session_uses = {}
+    phase_kinds = {}
     for path in steps:
         body = text[path]
         found = list(HEAD.finditer(body))
@@ -153,6 +154,7 @@ def check(folder):
                 except re.error as exc:
                     errors.append(f"{task}: invalid expected pattern: {exc}")
             info = task_info(section)
+            phase_kinds.setdefault(path.stem, set()).add(info["kind"])
             raw_session = SESSION.search(section)
             if raw_session:
                 key, err = parse_session(raw_session.group(1))
@@ -173,6 +175,11 @@ def check(folder):
                     errors += [f"{direction.name}: {item}" for item in creative.problems(data)]
             if "ถ้าไม่ผ่าน" not in section and "If it fails" not in section:
                 warns.append(f"{task}: no fallback (ถ้าไม่ผ่าน / If it fails)")
+            if info["style"] in ("steps", "skeleton"):
+                if "tools/" not in section and "tools\\" not in section:
+                    warns.append(f"{task}: '{info['style']}' task references no prepared file in tools/ (risk: model probes and times out)")
+                if not PREFLIGHT.search(section):
+                    warns.append(f"{task}: '{info['style']}' task has no preflight (เช็กก่อน / Preflight) block")
 
     if (folder / "playbook.json").is_file():
         data = load(folder / "playbook.json", errors)
@@ -185,6 +192,9 @@ def check(folder):
         if "creative" in kinds and len(kinds) > 1:
             names = ", ".join(task for task, _ in uses)
             warns.append(f"session key '{key}' mixes creative and non-creative tasks ({names})")
+    for phase, kinds in sorted(phase_kinds.items()):
+        if kinds & {"code", "transform", "creative"} and "check" not in kinds:
+            warns.append(f"{phase}: has work tasks without a 'check' review/polish task")
     for name, items in (("STATE.md", rows), ("steps/", heads)):
         for task in duplicates(items):
             errors.append(f"{name}: {task} appears more than once")

@@ -1,43 +1,43 @@
-# CONTEXT — {{ชื่องาน}}
+# CONTEXT — {{Job Name}}
 
-> สำหรับผู้วางแผนและผู้ตรวจ โมเดลที่ลงมือไม่ได้อ่านไฟล์นี้ ข้อที่ต้องใช้ให้เขียนใน `steps/`
-> **[ยืนยันแล้ว]** = ตรวจกับของจริง {{วันที่}} · **[ยังไม่ทดสอบ]** = ต้องผ่าน task นำร่องก่อน
+> For the planner and reviewer. The executing model does not read this file; put anything it needs inside `steps/`.
+> **[verified]** = checked against the real environment {{Date}} · **[untested]** = must pass a pilot task first
 
-## 1. เป้าหมาย
-{{โจทย์ของผู้ใช้ใน 1–3 ประโยค}}
-ผลส่งมอบ: {{ไฟล์ รูปแบบ ตัวเลข}}
-คำสั่งเฉพาะจากผู้ใช้: {{รายการ}}
+## 1. Goal
+{{User prompt in 1–3 sentences}}
+Deliverable: {{Files, format, numbers}}
+Explicit user constraints: {{List}}
 
-## 2. เครื่องและเครื่องมือ
-| รายการ | ค่าหรือ path เต็ม | สถานะ |
+## 2. Machine and tools
+| Item | Value or full path | Status |
 |---|---|---|
-| OS / shell | {{}} | [ยืนยันแล้ว] |
-| พื้นที่ว่าง | {{}} | [ยืนยันแล้ว] |
-| {{เครื่องมือ}} | {{path และเวอร์ชัน}} | {{}} |
+| OS / shell | {{}} | [verified] |
+| Free disk space | {{}} | [verified] |
+| {{Tool}} | {{Path and version}} | {{}} |
 
-## 3. ข้อมูลนำเข้า
-{{ที่อยู่ จำนวน ขนาด รูปแบบจริง ไฟล์ที่ใช้ไม่ได้และเหตุผล}}
+## 3. Inputs
+{{Location, count, size, actual format, unreadable/corrupt files and why}}
 
-## 4. กับดัก
-1. **ห้าม{{…}}** เพราะ{{หลักฐานที่พบ}} ให้{{ทำแทน}}
+## 4. Pitfalls
+1. **Do not {{…}}** because {{evidence found}}. Do {{alternative}} instead.
 
-## 5. คำสั่งที่ทดสอบแล้ว
+## 5. Tested commands
 ```text
-{{คำสั่งเต็ม}}
+{{Full command}}
 ```
-ผลจริง: {{ผลลัพธ์}}
+Actual output: {{Output}}
 
-## 6. การตัดสินใจที่ล็อกแล้ว
-| เรื่อง | เลือก | เหตุผล | ทางสำรอง |
+## 6. Locked decisions
+| Topic | Choice | Reason | Fallback |
 |---|---|---|---|
 | {{}} | {{}} | {{}} | {{}} |
 
-## 7. ความเสี่ยง
-| ความเสี่ยง | task ที่ป้องกัน |
+## 7. Risks
+| Risk | Mitigating task |
 |---|---|
 | {{}} | {{P?.?}} |
 
-## 8. โครงสร้างไฟล์
+## 8. File layout
 ```text
-{{ต้นไม้ไฟล์ที่จะมีเมื่อจบ}}
+{{Expected file tree when finished}}
 ```
