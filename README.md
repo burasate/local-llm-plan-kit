@@ -1,40 +1,169 @@
 # local-llm-plan-kit
 
-ให้โมเดลใหญ่ (Claude, Codex, Gemini) วางแผน แล้วให้โมเดลเล็กในเครื่องหรือเครือข่ายของคุณลงมือทำผ่าน [OpenCode](https://opencode.ai)
-สคริปต์เป็นผู้ตรวจงาน จับเวลา และติ๊กสถานะ ไม่ใช้คำบอกเล่าของโมเดล
+**Flagship model วาง plan → local LLM execute → script verify ทุก task**
 
-## ติดตั้ง
+Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให้ Claude, GPT หรือ Gemini ทำ task breakdown แล้ว handoff ให้ local LLM ของคุณรันทีละ task แบบ context น้อยที่สุด
 
-ใช้กับ **OpenCode 2 เท่านั้น** แนะนำให้ agent ติดตั้งให้ เปิดโฟลเดอร์นี้ใน OpenCode โหมด Build แล้วพิมพ์:
+> *English: A flagship model plans, your local LLM executes, and a script verifies every task. OpenCode 2 only. To install, open this folder in OpenCode and say: "Install this repo by following AGENT_INSTALL.md".*
+
+> ⚠️ **Experimental 0.1.0** ทดสอบบน Windows กับ sample project เท่านั้น local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
+
+## Why
+
+| Pain point ของ local LLM | วิธีที่ kit นี้ใช้ |
+|---|---|
+| หลุดโฟกัสเมื่อ context ใหญ่ | 1 task = 1 fresh session ส่งเฉพาะ task packet |
+| เคลมว่า done ทั้งที่ยังไม่เสร็จ | script รัน check command และอัปเดต state เอง |
+| Hallucinate เมื่อข้อมูลไม่พอ | ต้องผ่าน exam ก่อน รวมข้อที่ต้องตอบ `NOT_IN_PLAN` |
+| ติด error loop | มี playbook, fallback และ retry limit |
+| Overthinking | มี timeout ต่อ task และ interrupt session ถึงฝั่ง server |
+
+## Quick start
+
+### 1. Install
+
+**Requirements:** OpenCode 2, Python 3.10+ และ local model ที่ connect กับ OpenCode แล้ว
+
+แนะนำให้ agent ติดตั้งให้ เปิด repo นี้ใน OpenCode ที่ Build mode แล้ว prompt:
 
 > ติดตั้งจาก repo นี้ ตาม AGENT_INSTALL.md
 
-agent จะถามครั้งเดียวว่าใช้โมเดล local ตัวไหน ชุดนี้ไม่ผูกกับโมเดลใดโมเดลหนึ่ง
-อัปเดตหรือถอนก็บอก agent ได้ด้วยประโยคแบบเดียวกัน
+agent จะถามว่าใช้ local model ตัวไหน kit นี้ model-agnostic ไม่ lock กับ model ใด
 
 <details>
-<summary>ติดตั้งเอง</summary>
-
-ต้องมี Python 3.10+ และต่อโมเดล local ใน OpenCode ไว้แล้ว
+<summary>Manual install</summary>
 
 ```text
 python install.py --list-models
 python install.py --model provider/model
-python install.py --status
-python install.py --uninstall
 ```
 
-จบแล้วรันคำสั่ง `doctor` ที่ตัวติดตั้งแสดง
+จากนั้นรัน `doctor` command ที่ installer แสดง ทุก check ต้องขึ้น `PASS`
 
 </details>
 
-- ไม่อ่านและไม่แก้ `opencode.json(c)`
-- สำรองไฟล์ที่ถูกแทนไว้ใน `backups/` และคืนของเดิมเองถ้าติดตั้งพลาด
-- อัปเดตแล้วค่าใน `config.json` ของคุณยังอยู่
-- ถอนแล้วสถิติและไฟล์สำรองยังอยู่ ใส่ `--purge` ถ้าต้องการลบด้วย
-### ลดเวลาคิด (ไม่บังคับ)
+### 2. Prompt
 
-ถ้าโมเดลคิดนาน เพิ่ม variant ใน `opencode.jsonc` แล้วติดตั้งด้วย `--model "provider/model#low"`
+อยู่ใน Build mode เลือก flagship model แล้วสั่ง เช่น:
+
+> วางแผนให้โมเดลเล็กทำ: merge ไฟล์ CSV ใน data/ เป็น report เดียว ห้ามแก้ source file
+
+ใส่ 3 อย่างนี้ใน prompt จะแทบไม่ถูกถามกลับ:
+
+1. **Goal:** งานที่ต้องทำ
+2. **Definition of done:** ผลแบบไหนถือว่าเสร็จ
+3. **Constraints:** สิ่งที่ห้ามแตะ
+
+## Workflow
+
+```text
+Prompt ครั้งเดียว
+   ↓
+PLAN      flagship สำรวจ environment → แตก task → ออก exam
+   ↓
+EXAM      local LLM ทำ stress test ── fail → flagship แก้ plan
+   ↓ pass
+SEAL      lock plan ด้วย hash แก้ทีหลังต้อง re-test
+   ↓
+EXECUTE   local LLM ทำทีละ task ⇄ script verify
+   ↓
+REPORT    output, timing และ lessons learned
+```
+
+### Self-healing
+
+เมื่อ check ไม่ผ่าน ระบบ escalate ตามลำดับ:
+
+1. **Playbook:** inject เฉพาะ fix ที่ match กับ error ถ้าไม่มี ให้ local LLM debug เอง
+2. **Fallback:** เปลี่ยนไปใช้ approach สำรอง (ถ้า plan เตรียมไว้)
+3. **Blocked:** ครบ 3 attempts แล้วหยุด ให้ flagship repair plan ไม่เกิน 2 ครั้งต่อ task
+
+Human-in-the-loop เฉพาะเมื่อ local LLM แก้ protected file, connect model ไม่ได้ หรือ repair ครบแล้วยัง fail
+
+## Features
+
+### Pre-flight exam
+
+Question 7 types: `recall`, `paraphrase`, `fallback`, `forbidden`, `missing`, `near_miss`, `order`
+
+Grading เป็น deterministic เทียบกับ answer key ตรงๆ ไม่ใช้ LLM-as-a-judge และมี reserve question bank กัน plan ที่ overfit กับข้อสอบ
+
+### Context diet
+
+`diet` ตัด line ที่ไม่จำเป็นออกจาก task packet แล้ว re-run exam ถ้า score ตกจะใส่คืน
+
+### Creative mode
+
+Flagship กำหนด art direction, constraints และ decision rules ไว้ก่อน จากนั้น local LLM brainstorm ไอเดีย script เลือกด้วย scoring แล้วค่อย execute ส่วนเรื่อง taste รอคุณ review ตอนจบ โดยไม่ block task อื่น
+
+### Learning ledger
+
+Script log ทุก attempt แล้วสรุปเป็น lessons ให้ flagship ใช้ปรับ estimate และ plan รอบถัดไป
+
+| Metric | ความหมาย |
+|---|---|
+| `work` | check-in (เริ่ม response) ถึง check-out (response จบ) ใช้เทียบ performance |
+| `wait` | startup, network latency และ queue |
+| `total` | wall-clock time ที่รอจริง |
+
+### Benchmark
+
+`bench` ทำ A/B test ของ task เดียวกันหลาย variant ใช้ quality เป็น gate แรก fail ครั้งเดียวคือตกรอบ แล้วจึงเทียบ `work` time กับ output tokens
+
+## Early benchmark
+
+Setup: qwen4 บน Ollama, reasoning effort `low`, งาน CSV transform
+
+| Variant | สิ่งที่เตรียมให้ | Work time | Runs |
+|---|---|---|---|
+| `script` | script พร้อมรัน | **4–12s** | 3 |
+| `skeleton` | code skeleton + TODO | 17–44s | 3 |
+| `steps` | instruction เป็นข้อ | 28–41s | 2 |
+
+Pass ทุก run แต่ sample size ยังเล็ก ตัวเลขจริงขึ้นกับ model และ hardware ของคุณ
+
+**Takeaway:** ยิ่ง local LLM ต้อง generate token น้อย งานยิ่งจบเร็ว
+
+## CLI reference
+
+ปกติ flagship เรียกให้เอง ถ้าจะรันเอง tool อยู่ที่
+`~/.config/opencode/skills/run-local-plan/scripts/local_llm.py`
+
+```text
+python -X utf8 local_llm.py doctor
+```
+
+| Command | หน้าที่ |
+|---|---|
+| `doctor` | health check ของ installation และ model connection |
+| `status <plan>` | ดู progress |
+| `work <plan> --all` | execute ต่อจนจบ plan |
+| `report <plan>` | ดู timing และจำนวน attempts |
+| `review <plan> P1.2 accept` | approve งาน creative |
+| `review <plan> P1.2 redo --note "..."` | ส่ง feedback ให้ทำใหม่ |
+| `learn` | สรุป lessons จากทุก plan |
+
+ดู command ทั้งหมดด้วย `--help`
+
+## Configuration
+
+แก้ที่ `~/.config/opencode/skills/run-local-plan/config.json` custom value ไม่หายเมื่อ update
+
+| Key | Default | ความหมาย |
+|---|---|---|
+| `max_attempts` | 3 | attempts ต่อ task |
+| `max_repairs` | 2 | จำนวนครั้งที่ repair plan ได้ต่อ task |
+| `time_limit.factor` | 4 | timeout = estimate × ค่านี้ |
+| `time_limit.min_sec` | 120 | timeout ขั้นต่ำ (วินาที) |
+| `exam.stress_repeat` | 3 | จำนวน rounds ของ stress test |
+| `ideas` | 3 | จำนวน ideas ต่องาน creative |
+
+เปลี่ยน model ด้วย `python install.py --model provider/model` อย่าแก้ใน config ตรงๆ เพราะ agent files ต้อง sync ตาม
+
+<details>
+<summary>ลด reasoning effort เมื่อ model overthink</summary>
+
+เพิ่ม variant ใน `opencode.jsonc`
 
 ```jsonc
 "providers": { "provider": { "models": { "model": {
@@ -42,47 +171,63 @@ python install.py --uninstall
 } } } }
 ```
 
-## ใช้งาน
+แล้วรัน `python install.py --model "provider/model#low"` บาง model อาจไม่ support
 
-อยู่ที่ Build ตามปกติ แล้วบอกโมเดลใหญ่ว่า **"วางแผนให้โมเดลเล็กทำ ..."** ครั้งเดียว ระบบจะวางแผน สอบ ล็อก สั่งงาน ตรวจ และรายงานตอนจบ
-agent ของชุดนี้ซ่อนจากรายการสลับ คุณจะเห็นแค่ Build กับ Plan
+</details>
 
-| ส่วน | หน้าที่ |
+## Security & privacy
+
+- **Sandbox ไม่สมบูรณ์:** file tools เขียนนอก project ไม่ได้ แต่ script ที่ local LLM เขียนเองยังทำได้
+- **Protected files:** detect หลังไฟล์ถูกแก้แล้ว ระบบ stop ให้ แต่ไม่ rollback
+- **Fail-safe permissions:** ถ้า agent file หายหรือถูกแก้ tool จะไม่เรียก model
+- **Data flow:** เนื้อหางานถูกส่งไปยัง provider ของ flagship และ model ที่คุณเลือกเป็นตัว execute
+- **Local ledger:** สถิติรวมอยู่ที่ `~/.local/share/local_llm` เก็บ metrics, task type และชื่อ model ส่วน error log อยู่ใน plan folder
+- **OpenCode config:** installer ไม่อ่านและไม่แก้ `opencode.json(c)`
+
+## Update & uninstall
+
+```text
+python install.py                      update
+python install.py --status             ดู version และไฟล์ที่ถูก modify
+python install.py --uninstall          uninstall แต่เก็บ ledger และ backups
+python install.py --uninstall --purge  uninstall พร้อมลบ ledger และ backups
+```
+
+ไฟล์ที่ถูก overwrite จะ backup ไว้ที่ `~/.config/opencode/backups/` ถ้า install fail กลางทางจะ rollback ให้ และไม่แตะ plan ใน project ของคุณ
+
+## Troubleshooting
+
+| Symptom | Fix |
 |---|---|
-| `skills/plan-for-local` | คู่มือของผู้วางแผน แม่แบบ และตัวอย่าง |
-| `skills/run-local-plan` | คู่มือของผู้ลงมือ และเครื่องมือ `local_llm.py` |
-| `agents/local-*.md` | สิทธิ์ของโมเดลเล็กแต่ละบทบาท |
-| `examples/lab` | แผนตัวอย่าง 4 task และชุดแข่งความเร็ว 2 ชุด |
+| `FAIL agents` | รัน `python install.py` อีกครั้ง |
+| `FAIL model` | เช็กชื่อด้วย `python install.py --list-models` แล้วเลือกใหม่ |
+| `FAIL answer` | เช็กว่า model server online อยู่ |
+| `plan is not sealed` / `plan changed` | ให้ flagship re-test และ seal ใหม่ |
+| `BLOCKED` | อ่าน `BLOCKED.md` ใน plan folder |
+| `a plan is running now` | รอ plan จบก่อน install หรือ uninstall |
+| `wait` สูง | bottleneck อยู่ที่ network หรือ server ไม่ใช่ plan |
 
-### เวลาในรายงาน
+## Project structure
 
-สคริปต์อ่านเวลาจากสัญญาณของ OpenCode โมเดลไม่ได้รายงานเอง
+```text
+AGENT_INSTALL.md         install guide สำหรับ agent
+install.py               install / update / uninstall
+config.example.json      default config
+agents/                  permission ของ local LLM แต่ละ role
+skills/plan-for-local/   planner skill + templates
+skills/run-local-plan/   executor skill + CLI
+examples/lab/            sample plan 4 tasks + bench variants
+tests/                   installer tests
+```
 
-| ค่า | ความหมาย |
-|---|---|
-| `work` | เช็กอิน (โมเดลเริ่มตอบ) ถึงเช็กเอาต์ (ตอบจบ) ใช้เทียบความเร็ว |
-| `wait` | เปิดโปรแกรม เน็ต คิว และโหลดโมเดล |
-| `total` | เวลาที่คุณรอจริง ใช้กับเพดานเวลา |
+## Known limitations
 
-`bench` จะบอกว่าสรุปไม่ได้ ถ้าแบบที่เร็วกว่าเขียน token มากกว่า
+- Exam 100% แปลว่าเข้าใจ plan ไม่ได้ guarantee ว่างานจะสำเร็จ
+- Quality ของ output เชื่อได้เท่ากับ check command ใน plan
+- ยังไม่ได้ทดสอบ end-to-end จาก prompt เดียว รวม auto-repair
+- ยังไม่ได้ทดสอบบน macOS และ Linux
 
-## ถ้าไฟล์หาย
-
-| หาย | ผล | แก้ |
-|---|---|---|
-| `agents/local-*.md` หรือถูกแก้ | เครื่องมือไม่ยอมเรียกโมเดล | `python install.py` |
-| `opencode.jsonc` | ต่อโมเดลไม่ได้ `doctor` ขึ้น `FAIL model` | ตั้ง provider ใหม่ |
-| `~/.local/share/local_llm` | สถิติรวมหาย งานทำต่อได้ | ไม่ต้องทำอะไร |
-| `.local_llm` ในโฟลเดอร์แผน | ต้องสอบและล็อกแผนใหม่ ความคืบหน้าอยู่ใน `STATE.md` | `stress --final` แล้ว `seal` |
-
-## ข้อจำกัด
-
-- สอบผ่าน 100% แปลว่าเข้าใจแผน งานจริงเชื่อได้เท่ากับคำสั่งตรวจที่เขียนไว้
-- โมเดลเขียนไฟล์นอกโปรเจกต์ผ่านเครื่องมือของ OpenCode ไม่ได้ แต่สคริปต์ที่มันเขียนเองยังทำได้ สำรองงานสำคัญก่อน
-- ไฟล์นอกรายการ "แก้ไขได้" ถูกตรวจ**หลัง**แก้แล้ว ระบบหยุดงานให้ แต่ไม่กู้ไฟล์คืน
-- ฝั่งผู้วางแผนกันโมเดลเล็กด้วยข้อความในสกิลเท่านั้น
-
-## ทดสอบ
+## Development
 
 ```text
 python -X utf8 -m unittest discover tests
@@ -90,4 +235,8 @@ cd skills/run-local-plan/scripts
 python -X utf8 -m unittest test_local_llm
 ```
 
-ห้าม commit `opencode.jsonc` หรือ `config.json` จริง เพราะอาจมี API key และที่อยู่เซิร์ฟเวอร์ (`.gitignore` กันไว้แล้ว)
+Unit tests ไม่เรียก model จริง ห้าม commit `opencode.jsonc` หรือ `config.json` ของคุณ เพราะอาจมี API key
+
+## License
+
+[MIT](LICENSE)
