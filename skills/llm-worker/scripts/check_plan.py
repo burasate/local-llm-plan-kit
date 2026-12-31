@@ -4,6 +4,7 @@ Usage: python -X utf8 check_plan.py <folder containing STATE.md>
 Exit code: 0 = no ERROR, 1 = at least one ERROR, 2 = wrong usage.
 """
 import ast
+import fnmatch
 import json
 import re
 import sys
@@ -21,6 +22,15 @@ CHECK = re.compile(r"^(?:ตรวจ|Check):[ \t]*\n+[ \t]*```\w*[^\n]*\n(.*?)^
 PREFLIGHT = re.compile(r"^(?:เช็กก่อน|Preflight):[ \t]*\n+[ \t]*```\w*[^\n]*\n(.*?)^[ \t]*```[^\n]*\n?", re.M | re.S)
 EXPECTED = re.compile(r"^(?:ต้องได้|Expected):[ \t]*`([^`\n]+)`", re.M)
 RANGE = re.compile(r"(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)")
+SHALLOW_CHECK = re.compile(
+    r"\b(?:os\.path\.(?:exists|isfile|isdir|getsize)|Path\([^)]*\)\.(?:exists|is_file|is_dir|stat)|Test-Path|Get-Item)\b")
+DEEP_CHECK = re.compile(
+    r"\b(?:open|read_text|read_bytes|json\.load|json\.loads|csv\.|probe|ffprobe|VideoCapture|cv2\.|Image\.open|"
+    r"ast\.|re\.search|re\.match|sqlite3|ElementTree)\b|\S+\.py\b")
+MEDIA_EXT = re.compile(r"\.(?:mp4|mov|avi|mkv|webm|wav|mp3|flac)\b", re.I)
+MEDIA_PROBE = re.compile(r"\b(?:probe|ffprobe|ffmpeg|VideoCapture|cv2|av\.open|moviepy|wave\.open)\b|\S+\.py\b", re.I)
+TOOL_REF = re.compile(r"(?:tools|checks)[/\\][A-Za-z0-9_./\\-]+\.py")
+TODO_MARK = re.compile(r"\b(?:TODO|FIXME|NotImplementedError)\b")
 
 KIND = re.compile(r"^(?:ชนิด|Kind):[ \t]*([a-z][\w-]*)[ \t]*$", re.M)
 STYLE = re.compile(r"^(?:รูปแบบ|Style):[ \t]*([a-z][\w-]*)[ \t]*$", re.M)
@@ -75,6 +85,28 @@ def task_info(section):
             "session": key,
             "rewind": rewind.group(1) if rewind else None,
             "allow": re.findall(r"`([^`]+)`", allow.group(1)) if allow else []}
+
+
+def deliverable_patterns(info):
+    """Output patterns a task must produce (excludes prebuilt tools/ and checks/ helpers unless writing code)."""
+    raw = [p.replace("\\", "/").strip("/") for p in info["allow"] if p.strip()]
+    out = [p for p in raw if not p.casefold().startswith(("tools/", "checks/"))]
+    if not out and info["kind"] == "code" and info["style"] != "script":
+        return raw
+    return out
+
+
+def can_overwrite(check_patterns, producer_patterns):
+    """Return check May-change patterns that could modify a producer task's deliverables."""
+    overlaps = []
+    for cp in (p.replace("\\", "/").strip("/").casefold() for p in check_patterns if p.strip()):
+        if cp.startswith(("tools/", "checks/")):
+            continue
+        for pp in (p.replace("\\", "/").strip("/").casefold() for p in producer_patterns if p.strip()):
+            if fnmatch.fnmatchcase(pp, cp) or (not pp.endswith("/*") and fnmatch.fnmatchcase(cp, pp)):
+                overlaps.append(cp)
+                break
+    return sorted(set(overlaps))
 
 
 def playbook_problems(data, tasks):

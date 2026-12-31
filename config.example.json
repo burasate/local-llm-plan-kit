@@ -20,6 +20,7 @@
   },
   "max_attempts": 3,
   "max_repairs": 2,
+  "max_rewinds": 1,
   "budget": {
     "baseline_max_tokens": 4000,
     "packet_max_tokens": 8000,
