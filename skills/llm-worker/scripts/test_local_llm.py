@@ -561,6 +561,24 @@ class ToolTest(unittest.TestCase):
         self.assertTrue(any("Recurring error 'timeout': 2 times" in line for line in advice))
         self.assertTrue(any("Style comparison for code on m" in line for line in advice))
 
+    def test_on_fail_rewind_validation(self):
+        p1 = (self.root / "steps" / "P1.md").read_text(encoding="utf-8")
+        p1 = re.sub(r"^(## P1\.1[^\n]*\n)", r"\1on_fail_rewind: P0.1\n", p1, count=1, flags=re.M)
+        self.write("steps/P1.md", p1)
+        _, errors, _ = check_plan.check(self.root)
+        self.assertEqual(errors, [])
+        self.assertEqual(check_plan.task_info(tool.Plan(self.root).tasks["P1.1"])["rewind"], "P0.1")
+        self.assertNotIn("on_fail_rewind", tool.Plan(self.root).packet("P1.1"))
+        p1_bad = re.sub(r"on_fail_rewind: P0\.1", "on_fail_rewind: P9.9", p1)
+        self.write("steps/P1.md", p1_bad)
+        _, errors, _ = check_plan.check(self.root)
+        self.assertTrue(any("P9.9" in e for e in errors))
+
+    def test_exam_gap_diagnosis(self):
+        self.assertEqual(tool.exam_gap({"answer": "right"}, "NOT_IN_PLAN"), "missing_in_plan")
+        self.assertEqual(tool.exam_gap({"answer": "NOT_IN_PLAN"}, "right"), "guessed_when_missing")
+        self.assertEqual(tool.exam_gap({"answer": "right"}, "left"), "wrong_logic")
+
 
 if __name__ == "__main__":
     unittest.main()

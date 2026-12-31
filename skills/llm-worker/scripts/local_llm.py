@@ -602,6 +602,15 @@ def exam_sheet(packet, batch):
     return "\n".join(lines) + "\n", asked
 
 
+def exam_gap(question, got):
+    """Classify a wrong exam answer so the manager knows whether to enrich the plan or fix reasoning."""
+    if normal(got) == normal(NOT_IN_PLAN) and normal(question["answer"]) != normal(NOT_IN_PLAN):
+        return "missing_in_plan"
+    if normal(question["answer"]) == normal(NOT_IN_PLAN):
+        return "guessed_when_missing"
+    return "wrong_logic"
+
+
 def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
     """Return (all passed, largest input tokens, failed question ids)."""
     limit = config["budget"]["baseline_max_tokens"] + config["budget"]["packet_max_tokens"]
@@ -610,6 +619,7 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
         by_task.setdefault(q["task"], []).append(q)
     right = total = biggest = 0
     failed = []
+    gaps = {}
     for turn in range(repeat):
         for task, group in by_task.items():
             packet = plan.packet(task, omit)
@@ -621,6 +631,7 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
                                    tempfile.gettempdir(), sheet)
                 answers = parse_reply(reply["text"])
                 wrong = []
+                pass_whys = []
                 for key, q in asked.items():
                     raw = answers.get(key)
                     if isinstance(raw, dict) and "answer" in raw:
@@ -629,6 +640,8 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
                         val, why = raw, ""
                     if key not in answers or not is_correct(q, val):
                         wrong.append((q, val, why))
+                    elif q.get("type") == "cause_effect" and why:
+                        pass_whys.append((q["id"], why))
                 over = reply["in"] > limit
                 biggest = max(biggest, reply["in"])
                 total += len(asked)
@@ -644,13 +657,20 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
                 if over:
                     print(f"  over budget: {reply['in']} > {limit} tokens")
                 for q, got, why in wrong:
+                    gap = exam_gap(q, got)
+                    gaps[gap] = gaps.get(gap, 0) + 1
                     note = f"  (why: {why})" if why else ""
-                    print(f"  {q['id']}: want {q['answer']!r}, got {got!r}{note}")
+                    print(f"  [{gap}] {q['id']}: want {q['answer']!r}, got {got!r}{note}")
+                for qid, why in pass_whys:
+                    print(f"  [why] {qid}: {why}")
     percent = 100 * right / total if total else 0
     passed = percent >= config["exam"]["pass_percent"] and "token budget" not in failed
     if not quiet:
         print(f"{'PASS' if passed else 'FAIL'} {right}/{total} = {percent:.1f}%"
               f"  largest input {biggest} tokens  model {model}")
+        if gaps:
+            summary = ", ".join(f"{k}={v}" for k, v in sorted(gaps.items()))
+            print(f"  diagnosis: {summary}")
     return passed, biggest, sorted(set(failed))
 
 
@@ -856,6 +876,19 @@ def settle(config, plan, task, run):
     result = "violation" if changed else "blocked" if blocked else "fail"
     log_attempt(config, plan, task, run, number, tries["stage"], result, check)
     if blocked:
+        rewind_to = check_plan.task_info(plan.tasks[task]).get("rewind") if not changed else None
+        if rewind_to:
+            rpath = plan.meta / "rewinds.json"
+            rewinds = load_json(rpath, {})
+            if rewinds.get(task, 0) < 1:
+                save_json(rpath, {**rewinds, task: rewinds.get(task, 0) + 1})
+                set_attempt_state(plan, task, None)
+                drop_session(plan, session_key(plan, rewind_to))
+                guide = f"## Rewound from {task}\n{check['report']}\n\nFix the root cause so {task} can pass on re-check.\n"
+                set_attempt_state(plan, rewind_to, {"count": 0, "error_id": "", "stage": "rewind", "guide": guide})
+                plan.record(rewind_to, " ", "ย้อนกลับไปซ่อม", f"จาก {task}: ดูผลตรวจ")
+                print(f"↩️ REWIND {task} -> {rewind_to} (auto-repairing root cause)", flush=True)
+                return False, f"REWIND:{rewind_to}"
         set_attempt_state(plan, task, {**tries, "count": number, "violation": bool(changed)})
         rows = [row for row in ledger.read(plan.meta) if row["run"] == run["id"]]
         history = "\n".join(f"- attempt {row['attempt']} ({row['stage']}): {row['result']} "
@@ -1251,6 +1284,8 @@ def work_task(config, model, plan, task):
         icon = "✅" if passed else "❌"
         print(f"{icon} [{'PASS' if passed else 'FAIL'} {task}{note}]", flush=True)
         if passed:
+            return run["id"]
+        if text.startswith("REWIND:"):
             return run["id"]
         summary_lines = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("##")][-3:]
         for line in summary_lines:

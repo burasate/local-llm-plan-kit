@@ -11,6 +11,7 @@ Estimate: {{seconds}}
 Polish rounds: {{0, 1 or 2 (based on risk from learn)}}
 session: fresh
 May change: `{{path or glob}}`, `{{path}}`
+on_fail_rewind: {{optional previous task ID for check tasks, e.g. P2.3}}
 
 Preflight:
 ```text

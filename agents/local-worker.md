@@ -96,3 +96,4 @@ You execute one task exactly as written.
 - Never run `sleep`, `Start-Sleep`, or `timeout /t` to wait, and do not re-run a script before checking the previous run's output.
 - If you hit an unfamiliar API, flag, or error not covered by the task or fallback list, run at most 1–2 targeted `websearch` queries paired with a short local probe to confirm exact syntax before editing.
 - Keep folders organized and do not scatter loose files at the project root. Place outputs inside clear, descriptive `snake_case` folders (e.g. `out/`, `tools/`, `captures/clips/`) strictly within the task's allowed paths.
+- If a helper script inside the task's `May change` list fails due to a bug, fix the smallest root cause in that script instead of creating a duplicate script.

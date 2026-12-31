@@ -27,9 +27,10 @@ STYLE = re.compile(r"^(?:รูปแบบ|Style):[ \t]*([a-z][\w-]*)[ \t]*$", 
 ESTIMATE = re.compile(r"^(?:เวลาคาด|Estimate):[ \t]*(\d+)", re.M)
 SESSION = re.compile(r"^(?:เซสชัน|Session|session):[ \t]*([^\n]+?)[ \t]*$", re.M)
 SESSION_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
+REWIND = re.compile(r"^(?:ย้อนกลับเมื่อพลาด|on_fail_rewind):[ \t]*(P\d+\.\d+)[ \t]*$", re.M)
 ALLOW = re.compile(r"^(?:แก้ไขได้|May change):(.*)$", re.M)
 # Lines for the planner and the ledger. The model never sees them.
-META = re.compile(r"^(?:ชนิด|Kind|รูปแบบ|Style|เวลาคาด|Estimate|เซสชัน|Session|session):[^\n]*\n", re.M)
+META = re.compile(r"^(?:ชนิด|Kind|รูปแบบ|Style|เวลาคาด|Estimate|เซสชัน|Session|session|ย้อนกลับเมื่อพลาด|on_fail_rewind):[^\n]*\n", re.M)
 
 
 def order(task):
@@ -66,12 +67,13 @@ def parse_session(raw):
 
 
 def task_info(section):
-    """Return the kind, style, estimated seconds, session key and allowed files of a task."""
-    kind, style, estimate, session, allow = (p.search(section) for p in (KIND, STYLE, ESTIMATE, SESSION, ALLOW))
+    """Return the kind, style, estimated seconds, session key, rewind target and allowed files of a task."""
+    kind, style, estimate, session, rewind, allow = (p.search(section) for p in (KIND, STYLE, ESTIMATE, SESSION, REWIND, ALLOW))
     key, _ = parse_session(session.group(1) if session else "")
     return {"kind": kind.group(1) if kind else "other", "style": style.group(1) if style else "steps",
             "estimate": int(estimate.group(1)) if estimate else None,
             "session": key,
+            "rewind": rewind.group(1) if rewind else None,
             "allow": re.findall(r"`([^`]+)`", allow.group(1)) if allow else []}
 
 
@@ -133,6 +135,7 @@ def check(folder):
     heads = []
     session_uses = {}
     phase_kinds = {}
+    rewinds = []
     for path in steps:
         body = text[path]
         found = list(HEAD.finditer(body))
@@ -155,6 +158,8 @@ def check(folder):
                     errors.append(f"{task}: invalid expected pattern: {exc}")
             info = task_info(section)
             phase_kinds.setdefault(path.stem, set()).add(info["kind"])
+            if info["rewind"]:
+                rewinds.append((task, info["rewind"]))
             raw_session = SESSION.search(section)
             if raw_session:
                 key, err = parse_session(raw_session.group(1))
@@ -195,6 +200,11 @@ def check(folder):
     for phase, kinds in sorted(phase_kinds.items()):
         if kinds & {"code", "transform", "creative"} and "check" not in kinds:
             warns.append(f"{phase}: has work tasks without a 'check' review/polish task")
+    for src, target in rewinds:
+        if target not in heads:
+            errors.append(f"{src}: on_fail_rewind target '{target}' is not in the plan")
+        elif order(target) >= order(src):
+            errors.append(f"{src}: on_fail_rewind target '{target}' must come before {src}")
     for name, items in (("STATE.md", rows), ("steps/", heads)):
         for task in duplicates(items):
             errors.append(f"{name}: {task} appears more than once")
