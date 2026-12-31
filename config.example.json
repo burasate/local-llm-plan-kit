@@ -1,0 +1,54 @@
+{
+  "model": "PROVIDER/MODEL",
+  "allowed_models": [
+    "PROVIDER/*"
+  ],
+  "agents": {
+    "exam": "local-exam",
+    "work": "local-worker",
+    "idea": "local-idea"
+  },
+  "timeout_sec": {
+    "exam": 300,
+    "check": 300,
+    "idea": 180
+  },
+  "time_limit": {
+    "factor": 4,
+    "min_sec": 120,
+    "default_sec": 600
+  },
+  "max_attempts": 3,
+  "max_repairs": 2,
+  "budget": {
+    "baseline_max_tokens": 2000,
+    "packet_max_tokens": 3000,
+    "work_warn_tokens": 8000
+  },
+  "exam": {
+    "repeat": 1,
+    "stress_repeat": 3,
+    "diet_repeat": 2,
+    "pass_percent": 100,
+    "questions_per_call": 4
+  },
+  "ideas": 3,
+  "bench": {
+    "screen_runs": 2,
+    "runs": 5,
+    "max_copy_mb": 200,
+    "tie_percent": 10
+  },
+  "ledger_dir": "~/.local/share/local_llm",
+  "min_evidence": 3,
+  "ignore_dirs": [
+    ".git",
+    ".local_llm",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "Saved",
+    "Intermediate",
+    "DerivedDataCache"
+  ]
+}

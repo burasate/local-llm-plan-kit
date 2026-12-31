@@ -1,0 +1,39 @@
+"""Detect files that a task changed without permission. Read-only, standard library only."""
+import fnmatch
+import os
+from pathlib import Path
+
+
+def snapshot(root, ignore_dirs, skip=()):
+    """Return {relative path: [size, mtime]}. `skip` holds absolute paths to leave out."""
+    root = Path(root).resolve()
+    skip = {os.path.normcase(str(path)) for path in skip}
+    ignored = {name.casefold() for name in ignore_dirs}
+    files = {}
+    for folder, names, entries in os.walk(root):
+        names[:] = [n for n in names if n.casefold() not in ignored
+                    and os.path.normcase(os.path.join(folder, n)) not in skip]
+        for name in entries:
+            path = os.path.join(folder, name)
+            if os.path.normcase(path) in skip:
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue  # deleted while walking, or a broken link
+            # Lists, not tuples, so a snapshot survives a round trip through JSON.
+            files[Path(path).relative_to(root).as_posix()] = [info.st_size, info.st_mtime_ns]
+    return files
+
+
+def allowed(path, patterns):
+    return any(fnmatch.fnmatchcase(path.casefold(), pattern.replace("\\", "/").casefold())
+               for pattern in patterns)
+
+
+def compare(before, after, patterns):
+    """Return (existing files changed or deleted, new files), both outside `patterns`."""
+    changed = [path for path, info in before.items()
+               if after.get(path) != info and not allowed(path, patterns)]
+    extra = [path for path in after if path not in before and not allowed(path, patterns)]
+    return sorted(changed), sorted(extra)

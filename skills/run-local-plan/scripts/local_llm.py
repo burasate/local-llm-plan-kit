@@ -1,0 +1,1385 @@
+"""Run and examine a small local model on a STATE.md plan, through `opencode run`.
+
+Standard library only. Settings are in ../config.json.
+
+  python -X utf8 local_llm.py doctor  [--offline]
+  python -X utf8 local_llm.py ping
+  python -X utf8 local_llm.py packet  <plan> P1.2
+  python -X utf8 local_llm.py exam    <plan> <exam.json> [--task P1.2]
+  python -X utf8 local_llm.py stress  <plan> <exam.json> [--final]
+  python -X utf8 local_llm.py diet    <plan> <exam.json> P1.2
+  python -X utf8 local_llm.py seal    <plan> [--project DIR] [--untested]
+  python -X utf8 local_llm.py status  <plan>
+  python -X utf8 local_llm.py next    <plan>
+  python -X utf8 local_llm.py done    <plan> P1.2 [--note "cause and fix"]
+  python -X utf8 local_llm.py work    <plan> [P1.2 | --all]
+  python -X utf8 local_llm.py unblock <plan> P1.2 [--approved]
+  python -X utf8 local_llm.py idea    <plan> P1.2 [--diagram]
+  python -X utf8 local_llm.py review  <plan> P1.2 accept|redo [--note "..."]
+  python -X utf8 local_llm.py bench   <plan> P1.2 <variants folder> [--fixture DIR] [--runs 5]
+  python -X utf8 local_llm.py report  [<plan>]
+  python -X utf8 local_llm.py learn   [<plan>]
+
+Exit code: 0 = ok, 1 = failed, 2 = wrong usage or setup, 3 = plan is blocked.
+"""
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from statistics import median
+
+import check_plan
+import creative
+import guard
+import ledger
+
+CONFIG = Path(__file__).resolve().parent.parent / "config.json"
+TYPES = ("recall", "paraphrase", "fallback", "forbidden", "missing", "near_miss", "order")
+NOT_IN_PLAN = "NOT_IN_PLAN"
+TAIL = 1500  # characters of command output kept for reports and retries
+PROGRESS_EVERY = 15  # seconds
+REFINE_BACKUP = 50_000_000  # bytes
+PING = "Packet: the status is READY. Question: what is the status?"
+WORK_MESSAGE = "Do the task in the attached file now. Then report the result in at most 5 lines."
+
+
+class SetupError(Exception):
+    """Wrong input or environment. The user or the planner has to fix it."""
+
+
+class Blocked(Exception):
+    """The plan cannot continue until the planner repairs a task."""
+
+
+# ---------- files ----------
+
+def load_json(path, default=None):
+    if default is not None and not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise SetupError(f"cannot read {path}: {exc}") from exc
+
+
+def write_atomic(path, text):
+    """Replace the file in one move, so an interrupted write cannot truncate it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(text, encoding="utf-8", newline="")
+    os.replace(temp, path)
+
+
+def save_json(path, data):
+    write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+# ---------- plan ----------
+
+class Plan:
+    def __init__(self, folder):
+        self.folder = Path(folder).resolve()
+        self.state_path = self.folder / "STATE.md"
+        self.meta = self.folder / ".local_llm"
+        if not self.state_path.is_file():
+            raise SetupError(f"STATE.md not found in {self.folder}")
+        self.reload()
+
+    def reload(self):
+        self.state = self.state_path.read_text(encoding="utf-8")
+        self.rows = [(task, mark) for mark, task in check_plan.ROW.findall(self.state)]
+        self.phases, self.tasks = {}, {}
+        for path in sorted((self.folder / "steps").glob("P*.md")):
+            intro, tasks = check_plan.split_tasks(path.read_text(encoding="utf-8"))
+            self.phases[path.stem] = intro
+            self.tasks.update(tasks)
+
+    def section(self, number):
+        match = re.search(rf"^## {number}\..*?\n(.*?)(?=^## |\Z)", self.state, re.M | re.S)
+        return match.group(1) if match else ""
+
+    def require(self, task):
+        if task not in self.tasks or task not in dict(self.rows):
+            raise SetupError(f"task {task} is not in both STATE.md and steps/")
+
+    def project(self):
+        lock = load_json(self.meta / "plan.lock.json", {})
+        return Path(lock.get("project") or self.folder)
+
+    def digest(self):
+        """Hash what the worker relies on. Progress marks and the log are left out."""
+        parts = [self.section(2), self.section(4), " ".join(task for task, _ in self.rows)]
+        files = [self.folder / "CONTEXT.md", *sorted((self.folder / "steps").glob("P*.md")),
+                 self.meta / "diet.json", self.folder / "playbook.json",
+                 *sorted((self.folder / "steps").glob("P*.creative.json"))]
+        for path in files:
+            if path.is_file():
+                parts.append(path.name + "\n" + path.read_text(encoding="utf-8"))
+        return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+    def task_hash(self, task):
+        return hashlib.sha256(self.tasks[task].encode("utf-8")).hexdigest()
+
+    def omitted(self, task):
+        """Lines that `diet` proved unnecessary. Ignored once the task text changes."""
+        entry = load_json(self.meta / "diet.json", {}).get(task, {})
+        return set(entry.get("omit", [])) if entry.get("task") == self.task_hash(task) else set()
+
+    def optional_lines(self, task):
+        """Lines that `diet` may remove. Rules and the task itself are never optional,
+        and neither is a constant that the task mentions by name."""
+        constants = [line for line in clean(self.section(4)) if line.startswith("|")][2:]
+        constants = [line for line in constants
+                     if line.split("|")[1].strip(" `*") not in self.tasks[task]]
+        intro = [line for line in clean(self.phases[task.split(".")[0]]) if not line.startswith("#")]
+        return constants, intro
+
+    def packet(self, task, omit=None, body=None):
+        """Everything the model needs for one task, and nothing else."""
+        self.require(task)
+        omit = self.omitted(task) if omit is None else omit
+        # Only lines that are optional now can be left out, whatever an old diet.json says.
+        optional_constants, intro = self.optional_lines(task)
+        constants = [line for line in clean(self.section(4)) if line.startswith("|")][2:]
+        blocks = [
+            ("Rules", clean(self.section(2))),
+            ("Constants", [line for line in constants
+                           if line not in omit or line not in optional_constants]),
+            ("Before you start", [line for line in intro if line not in omit]),
+        ]
+        out = []
+        for title, lines in blocks:
+            if lines:
+                out += [f"## {title}", *lines, ""]
+        body = re.sub(r"<!--.*?-->", "", body or self.tasks[task], flags=re.S)
+        body = check_plan.PREFLIGHT.sub("", check_plan.META.sub("", body)).strip()
+        return "\n".join([*out, body]) + "\n"
+
+    def next_task(self):
+        """First unfinished task in order, or None when everything is finished."""
+        for task, mark in self.rows:
+            if mark == "!":
+                raise Blocked(f"{task} is blocked. The planner must fix it, then run seal and unblock.")
+            if mark == " ":
+                return task
+        return None
+
+    def verify_seal(self):
+        lock = load_json(self.meta / "plan.lock.json", {})
+        if not lock:
+            raise SetupError("plan is not sealed. The planner must run: seal")
+        if lock.get("digest") != self.digest():
+            raise SetupError("plan changed after it was sealed. The planner must test and seal it again")
+        if not self.project().is_dir():
+            raise SetupError(f"project folder not found: {self.project()}")
+
+    def record(self, task, mark, result, note):
+        """Set the task mark, move the pointer, and add one log row."""
+        raw = self.state_path.read_bytes().decode("utf-8")
+        newline = "\r\n" if "\r\n" in raw else "\n"
+        text = raw.replace("\r\n", "\n")
+        text, count = re.subn(rf"^(\|\s*\[)[ x~!](\]\s*\|\s*{re.escape(task)}\s*\|)",
+                              rf"\g<1>{mark}\g<2>", text, count=1, flags=re.M)
+        if count != 1:
+            raise SetupError(f"no row for {task} in STATE.md")
+        marks = check_plan.ROW.findall(text)
+        upcoming = next((name for state, name in marks if state in " !"), "DONE")
+        text = re.sub(r"^(\*\*(?:TASK ถัดไป|NEXT TASK):\*\*)[^\n]*",
+                      rf"\g<1> {upcoming}", text, count=1, flags=re.M)
+        note = " ".join(note.split()).replace("|", "/")[:160]
+        row = f"| {datetime.now():%Y-%m-%d %H:%M} | {task} | {result} | {note} |"
+        write_atomic(self.state_path, (text.rstrip("\n") + "\n" + row + "\n").replace("\n", newline))
+        self.reload()
+
+
+def clean(text):
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    return [line.rstrip() for line in text.splitlines() if line.strip()]
+
+
+# ---------- processes ----------
+
+def kill_tree(process):
+    """opencode.cmd starts child processes that keep the pipes open, so end them all."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                       capture_output=True, check=False)
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def run_process(cmd, cwd, timeout, progress=None):
+    """Return (exit code or None on timeout, stdout, stderr). `progress` gets the seconds so far."""
+    process = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, start_new_session=os.name != "nt")
+    try:
+        start = time.monotonic()
+        while True:
+            left = timeout - (time.monotonic() - start)
+            try:
+                out, err = process.communicate(timeout=min(left, PROGRESS_EVERY) if progress else left)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() - start >= timeout:
+                    raise
+                progress(time.monotonic() - start)
+        code = process.returncode
+    except subprocess.TimeoutExpired:
+        kill_tree(process)
+        out, err = process.communicate()
+        code = None
+    except BaseException:
+        kill_tree(process)
+        raise
+    return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def pick_model(config, override=None):
+    model = override or config["model"]
+    if not any(fnmatch.fnmatchcase(model, pattern) for pattern in config["allowed_models"]):
+        raise SetupError(f"{model} is not in allowed_models {config['allowed_models']}")
+    return model
+
+
+def agent_hash(text):
+    """install.py uses this too, to write agents.lock.json."""
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
+def verify_agent(name, cwd, home=None):
+    """The agent file holds the model's permissions, so never run without the installed one."""
+    home = home or CONFIG.parents[2]
+    lock = load_json(home / "skills" / "run-local-plan" / "agents.lock.json", {})
+    path = home / "agents" / f"{name}.md"
+    if name not in lock or not path.is_file():
+        raise SetupError(f"agent {name} is not installed. Run install.py")
+    if agent_hash(path.read_text(encoding="utf-8")) != lock[name]:
+        raise SetupError(f"agent {name} was edited after install, so its permissions are unknown. Run install.py")
+    # A project can override a global agent and give it more rights.
+    cwd = Path(cwd).resolve()
+    for folder in [home, *[place for root in (cwd, *cwd.parents) for place in (root, root / ".opencode")]]:
+        if folder != home:
+            for kind in ("agents", "agent"):
+                if (folder / kind / f"{name}.md").is_file() and folder.name == ".opencode":
+                    raise SetupError(f"{folder / kind / name}.md overrides the installed agent. Remove it")
+        for config_name in ("opencode.json", "opencode.jsonc"):
+            file = folder / config_name
+            if file.is_file() and f'"{name}"' in file.read_text(encoding="utf-8", errors="replace"):
+                raise SetupError(f"{file} changes agent {name}. Remove that entry")
+
+
+def stop_session(exe, session):
+    """Killing `opencode run` leaves the session working on the server, so stop it there too."""
+    try:
+        code, out, _ = run_process([exe, "api", "POST", f"/api/session/{session}/interrupt"],
+                                   tempfile.gettempdir(), 30)
+    except OSError:
+        return False
+    # A session that never started or already ended has nothing left to stop.
+    return code == 0 or "NotFound" in out
+
+
+def is_running(pid):
+    if os.name == "nt":  # os.kill(pid, 0) would end the process on Windows
+        run = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+                             capture_output=True, check=False)
+        return f'"{pid}"'.encode() in run.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def stop_orphans(exe, folder):
+    """Stop sessions whose tool was closed or crashed. They would slow down every later run."""
+    for path in folder.glob("ses_*.json"):
+        pid = load_json(path, {}).get("pid")
+        if isinstance(pid, int) and is_running(pid):
+            continue
+        if stop_session(exe, path.stem):
+            print(f"stopped a leftover session: {path.stem}")
+            path.unlink(missing_ok=True)
+
+
+def time_limit(config, plan, task):
+    estimate = check_plan.task_info(plan.tasks[task])["estimate"]
+    limit = config["time_limit"]
+    return max(limit["min_sec"], limit["factor"] * estimate) if estimate else limit["default_sec"]
+
+
+def call_model(config, model, role, message, cwd, attachment=None, limit=None, label=""):
+    """One fresh session. `message` must be a fixed string: it passes through cmd.exe."""
+    exe = shutil.which("opencode.cmd") or shutil.which("opencode")
+    if not exe:
+        raise SetupError("opencode is not on PATH")
+    verify_agent(config["agents"][role], cwd)
+    limit = limit or config["timeout_sec"][role]
+    running = ledger.shared_dir(config) / "running"
+    stop_orphans(exe, running)
+    session = f"ses_llm{secrets.token_hex(11)}"
+    marker = running / f"{session}.json"
+    save_json(marker, {"pid": os.getpid()})
+    finished = stopped = False
+
+    def progress(seconds):
+        print(f"  {label or role}: {seconds:.0f}s of {limit}s", flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="local_llm_") as temp:
+        cmd = [exe, "run", "--session", session, "--model", model, "--agent", config["agents"][role],
+               "--archived", "--format", "json", "--title", f"local-llm {role}"]
+        if attachment is not None:
+            packet = Path(temp) / "packet.md"
+            packet.write_text(attachment, encoding="utf-8", newline="\n")
+            cmd += ["--file", str(packet)]
+        start = time.time()
+        try:
+            code, out, err = run_process([*cmd, message], cwd, limit, progress)
+            finished = code is not None
+        finally:  # also after Ctrl+C
+            stopped = finished or stop_session(exe, session)
+            if stopped:
+                marker.unlink(missing_ok=True)
+    text, tokens_in, tokens_out, errors, stamps = [], 0, 0, [], []
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if isinstance(event.get("timestamp"), (int, float)):
+            stamps.append(event["timestamp"])
+        part = event.get("part") or {}
+        if event.get("type") == "text":
+            text.append(part.get("text", ""))
+        elif event.get("type") == "step_finish":
+            tokens = part.get("tokens") or {}
+            used = tokens.get("input", 0) + (tokens.get("cache") or {}).get("read", 0)
+            tokens_in = max(tokens_in, used)  # the fullest the context ever was
+            tokens_out += tokens.get("output", 0)
+        elif event.get("type") == "error":
+            errors.append(json.dumps(event.get("error", event), ensure_ascii=False)[:TAIL])
+    if code is None:
+        if stamps:
+            stamps.append(time.time() * 1000)  # it was thinking until it was stopped
+        errors.append(f"timeout after {limit}s" + ("" if stopped else ", session still running"))
+    elif code:
+        errors.append(f"exit {code}: {err.strip()[-TAIL:]}")
+    elif not text and not errors:
+        errors.append("empty reply")
+    return {"text": "\n".join(text).strip(), "in": tokens_in, "out": tokens_out,
+            "sec": time.time() - start,
+            # Check-in is the first sign of an answer, check-out is the last. The start of the
+            # program, the queue and the loading of the model stay outside.
+            "work_sec": (max(stamps) - min(stamps)) / 1000 if stamps else 0.0, "error": "; ".join(errors), "timeout": code is None, "stopped": stopped}
+
+
+# ---------- exam ----------
+
+def normal(value):
+    """Compare meaning, not JSON style: 517 = "517" = "517 ", C:\\a = C:/a, True = "true"."""
+    if isinstance(value, list):
+        return [normal(item) for item in value]
+    text = " ".join(str(value).split()).casefold()
+    text = re.sub(r"\\+", "/", text)
+    if re.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?", text):
+        text = text.replace(",", "")
+    return text
+
+
+def is_correct(question, answer):
+    accepted = [question["answer"], *question.get("accept", [])]
+    return any(normal(answer) == normal(item) for item in accepted)
+
+
+def parse_reply(text):
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        return {}
+    try:
+        data = json.loads(text[start:end + 1])
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_exam(path, plan):
+    path = Path(path).resolve()
+    for folder in {plan.folder, plan.project().resolve()}:
+        if path.is_relative_to(folder):
+            raise SetupError(f"move the exam out of {folder}: the worker could read the answers")
+    data = load_json(path)
+    questions = data.get("questions") if isinstance(data, dict) else None
+    if not isinstance(questions, list) or not questions:
+        raise SetupError('exam needs {"questions": [...]}')
+    seen = set()
+    for number, q in enumerate(questions, 1):
+        if not isinstance(q, dict):
+            raise SetupError(f"question {number}: must be an object")
+        for key in ("id", "task", "type", "ask"):
+            if not isinstance(q.get(key), str) or not q[key].strip():
+                raise SetupError(f"question {number}: '{key}' must be text")
+        if "answer" not in q:
+            raise SetupError(f"{q['id']}: 'answer' is missing")
+        if q["id"] in seen:
+            raise SetupError(f"{q['id']}: used twice")
+        seen.add(q["id"])
+        if q["type"] not in TYPES:
+            raise SetupError(f"{q['id']}: type must be one of {', '.join(TYPES)}")
+        if q.get("bank", "main") not in ("main", "reserve"):
+            raise SetupError(f"{q['id']}: bank must be main or reserve")
+        if q["type"] == "missing" and q["answer"] != NOT_IN_PLAN:
+            raise SetupError(f"{q['id']}: a 'missing' question must have the answer {NOT_IN_PLAN}")
+        for key in ("choices", "accept"):
+            if not isinstance(q.get(key, []), list):
+                raise SetupError(f"{q['id']}: '{key}' must be a list")
+        if q.get("choices") and normal(q["answer"]) not in [normal(c) for c in q["choices"]]:
+            raise SetupError(f"{q['id']}: the answer is not one of the choices")
+        plan.require(q["task"])
+    return questions
+
+
+def make_batches(questions, size, seed):
+    """Shuffle, and keep questions with the same answer apart so one cannot leak the other."""
+    common = {normal(value) for value in (NOT_IN_PLAN, True, False, "yes", "no")}
+    shuffled = list(questions)
+    random.Random(seed).shuffle(shuffled)
+    batches = []
+    for q in shuffled:
+        key = json.dumps(normal(q["answer"]), ensure_ascii=False)
+        for batch in batches:
+            keys = {json.dumps(normal(o["answer"]), ensure_ascii=False) for o in batch}
+            if len(batch) < size and (key.strip('"') in common or key not in keys):
+                batch.append(q)
+                break
+        else:
+            batches.append([q])
+    return batches
+
+
+def exam_sheet(packet, batch):
+    """Codes at both ends reveal a context that was cut without an error."""
+    first, last = secrets.token_hex(4), secrets.token_hex(4)
+    asked = {f"q{n}": q for n, q in enumerate(batch, 1)}
+    lines = [f"start code: {first}", "", "# PACKET", packet, "# QUESTIONS"]
+    for key, q in asked.items():
+        choices = f" Choose one of: {json.dumps(q['choices'], ensure_ascii=False)}" if q.get("choices") else ""
+        lines.append(f"{key}: {q['ask']}{choices}")
+    asked["start_code"] = {"id": "start code", "answer": first}
+    asked["end_code"] = {"id": "end code", "answer": last}
+    lines += ["", f"Reply with one JSON object with the keys: {', '.join(asked)}",
+              "", f"end code: {last}"]
+    return "\n".join(lines) + "\n", asked
+
+
+def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
+    """Return (all passed, largest input tokens, failed question ids)."""
+    limit = config["budget"]["baseline_max_tokens"] + config["budget"]["packet_max_tokens"]
+    by_task = {}
+    for q in questions:
+        by_task.setdefault(q["task"], []).append(q)
+    right = total = biggest = 0
+    failed = []
+    for turn in range(repeat):
+        for task, group in by_task.items():
+            packet = plan.packet(task, omit)
+            for batch in make_batches(group, config["exam"]["questions_per_call"], f"{task}-{turn}"):
+                sheet, asked = exam_sheet(packet, batch)
+                # A neutral folder keeps project instructions out of the exam context.
+                reply = call_model(config, model, "exam",
+                                   "Answer the questions in the attached file. JSON only.",
+                                   tempfile.gettempdir(), sheet)
+                answers = parse_reply(reply["text"])
+                wrong = [(q, answers.get(key)) for key, q in asked.items()
+                         if key not in answers or not is_correct(q, answers[key])]
+                over = reply["in"] > limit
+                biggest = max(biggest, reply["in"])
+                total += len(asked)
+                right += len(asked) - len(wrong)
+                failed += [q["id"] for q, _ in wrong] + (["token budget"] if over else [])
+                if quiet:
+                    continue
+                verdict = "FAIL" if wrong or over else "PASS"
+                print(f"{verdict} {task} round {turn + 1}: {len(asked) - len(wrong)}/{len(asked)}"
+                      f"  in {reply['in']}  out {reply['out']}  {reply['sec']:.0f}s", flush=True)
+                if reply["error"]:
+                    print(f"  error: {reply['error']}")
+                if over:
+                    print(f"  over budget: {reply['in']} > {limit} tokens")
+                for q, got in wrong:
+                    print(f"  {q['id']}: want {q['answer']!r}, got {got!r}")
+    percent = 100 * right / total if total else 0
+    passed = percent >= config["exam"]["pass_percent"] and "token budget" not in failed
+    if not quiet:
+        print(f"{'PASS' if passed else 'FAIL'} {right}/{total} = {percent:.1f}%"
+              f"  largest input {biggest} tokens  model {model}")
+    return passed, biggest, sorted(set(failed))
+
+
+# ---------- checking work ----------
+
+def matches(expected, output):
+    lines = [" ".join(line.split()) for line in output.splitlines() if line.strip()]
+    if not lines:
+        return False
+    if expected.startswith("re:"):
+        return re.search(expected[3:], output, re.M) is not None
+    span = check_plan.RANGE.fullmatch(expected)
+    if span:
+        try:
+            return float(span.group(1)) <= float(lines[-1].replace(",", "")) <= float(span.group(2))
+        except ValueError:
+            return False
+    return " ".join(expected.split()) in lines
+
+
+def run_check(config, plan, task, cwd=None):
+    """Run the task's own check command and describe the outcome."""
+    command, expected = check_plan.check_spec(plan.tasks[task])
+    if not command or not expected:
+        raise SetupError(f"{task}: no readable check command and expected value")
+    if os.name == "nt":
+        prefix = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONUTF8='1'\n"
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", prefix + command]
+    else:
+        cmd = ["sh", "-c", command]
+    start = time.time()
+    code, out, err = run_process(cmd, cwd or plan.project(), config["timeout_sec"]["check"])
+    passed = code == 0 and matches(expected, out)
+    status = "timeout" if code is None else f"exit {code}"
+    output = f"stdout:\n{out.strip()[-TAIL:]}\nstderr:\n{err.strip()[-TAIL:]}"
+    return {"passed": passed, "sec": time.time() - start, "output": output,
+            "error_type": "" if passed else error_type(code, out + "\n" + err),
+            "error_id": "" if passed else error_id(output),
+            "report": f"check command:\n{command.strip()}\nexpected: {expected}\n{status}\n{output}"}
+
+
+def error_type(code, output):
+    if code is None:
+        return "timeout"
+    names = re.findall(r"^\s*(?:\w+\.)*(\w+(?:Error|Exception))\b", output, re.M)
+    return names[-1] if names else "wrong_value" if code == 0 else "exit_code"
+
+
+def error_id(output):
+    """The same mistake gets the same id, even when line numbers differ."""
+    return hashlib.sha256(re.sub(r"\d+", "#", output).encode("utf-8")).hexdigest()[:10]
+
+
+def plan_files(plan):
+    names = ("STATE.md", "CONTEXT.md", "BLOCKED.md", "playbook.json", "steps", ".local_llm")
+    return [plan.folder / name for name in names]
+
+
+def take_snapshot(config, plan, task, root=None):
+    """None when the task does not say which files it may change."""
+    if not check_plan.task_info(plan.tasks[task])["allow"]:
+        return None
+    return guard.snapshot(root or plan.project(), config["ignore_dirs"], plan_files(plan))
+
+
+def file_changes(config, plan, task, before, root=None):
+    if before is None:
+        return [], []
+    return guard.compare(before, take_snapshot(config, plan, task, root),
+                         check_plan.task_info(plan.tasks[task])["allow"])
+
+
+# ---------- attempts ----------
+
+def new_run(config, plan, task, mode, model):
+    return {"id": secrets.token_hex(4), "mode": mode, "model": model, "start": time.time(),
+            "model_sec": 0.0, "work_sec": 0.0, "in": 0, "out": 0, "said": "", "timing_ok": True,
+            "before": take_snapshot(config, plan, task)}
+
+
+def add_reply(run, reply):
+    run["model_sec"] += reply["sec"]
+    run["work_sec"] += reply["work_sec"]
+    run["in"] = max(run["in"], reply["in"])
+    run["out"] += reply["out"]
+    run["said"] = reply["text"][-400:] or run["said"]
+
+
+def attempt_state(plan, task):
+    state = load_json(plan.meta / "attempts.json", {}).get(task, {})
+    if isinstance(state, int):  # written by the first version of this tool
+        state = {"count": state}
+    return {"count": 0, "error_id": "", "stage": "plan", "guide": "", **state}
+
+
+def set_attempt_state(plan, task, state):
+    path = plan.meta / "attempts.json"
+    data = load_json(path, {})
+    data.pop(task, None)
+    if state:
+        data[task] = state
+    save_json(path, data)
+
+
+def log_attempt(config, plan, task, run, number, stage, result, check, **more):
+    info, end = check_plan.task_info(plan.tasks[task]), time.time()
+    # An interactive runner checks in with `next` and out with `done`.
+    work = end - run["start"] if run["mode"] == "runner" else run["work_sec"]
+    entry = {"v": 2, "plan": ledger.plan_id(plan.folder), "run": run["id"], "task": task,
+             "kind": info["kind"], "style": info["style"], "model": run["model"], "mode": run["mode"],
+             "attempt": number, "stage": stage, "start": ledger.stamp(run["start"]),
+             "end": ledger.stamp(end), "sec": round(end - run["start"], 1),
+             "work_sec": round(work, 1), "wait_sec": round(max(0.0, run["model_sec"] - work), 1),
+             "model_sec": round(run["model_sec"], 1), "check_sec": round(check.get("sec", 0), 1),
+             "in": run["in"], "out": run["out"], "result": result,
+             "error_type": check.get("error_type", ""), "error_id": check.get("error_id", ""),
+             "estimate": info["estimate"], "timing_ok": run["timing_ok"],
+             "error": "" if result == "pass" else check.get("output", "")[-TAIL:],
+             "said": run["said"], **more}
+    ledger.append(config, plan.meta, entry)
+
+
+def guidance(config, plan, task, output, count, repeated):
+    """Choose the help for the next attempt. Return (stage, text)."""
+    book = load_json(plan.folder / "playbook.json", {})
+    entry = book.get("tasks", {}).get(task, {})
+    fixes = [fix for fix in [*entry.get("fixes", []), *book.get("common", [])]
+             if re.search(fix["when"], output, re.I | re.M)][:2]
+    last = count + 1 >= config["max_attempts"]
+    if entry.get("fallback") and (repeated or last):
+        return "fallback", ("Stop the first method. This replaces the numbered steps above, the allowed files and the check "
+                            f"stay the same:\n{entry['fallback']}")
+    if fixes and not repeated:
+        lines = [f"- Look at: {fix['check']}\n  Fix: {fix['fix']}" for fix in fixes]
+        return "playbook", "Known problem. Fix only this, even if the steps above say otherwise:\n" + "\n".join(lines)
+    allow = check_plan.task_info(plan.tasks[task])["allow"]
+    limit = f"\nChange only: {', '.join(allow)}" if allow else ""
+    return "self", ("No prepared fix matches. Solve it yourself:\n1. Read the error above.\n"
+                    "2. Open only the file that causes it.\n3. State the cause in one sentence.\n"
+                    "4. Make one small fix that is different from the last attempt.\n"
+                    "5. Run the check. In the report, say what the cause and the fix were." + limit)
+
+
+def preflight(config, plan, task):
+    """Check the plan's assumptions with a command before any model time is spent."""
+    found = check_plan.PREFLIGHT.search(plan.tasks[task])
+    if not found:
+        return
+    command = found.group(1).strip()
+    if os.name == "nt":
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+               "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONUTF8='1'\n"
+               + command + "\nif (-not $?) { exit 1 }"]
+    else:
+        cmd = ["sh", "-c", command]
+    code, out, err = run_process(cmd, plan.project(), config["timeout_sec"]["check"])
+    if code == 0:
+        return
+    report = f"{command}\nexit {code}\n{out.strip()[-TAIL:]}\n{err.strip()[-TAIL:]}"
+    write_atomic(plan.folder / "BLOCKED.md",
+                 f"# BLOCKED {task}\n\nThe preflight failed, so the plan does not match the real data. "
+                 f"The model was not called.\n\n````text\n{report}\n````\n\n"
+                 f"Planner: fix {task}, run stress --final, seal, then unblock {task}.\n")
+    plan.record(task, "!", "ติดปัญหา", "เช็กก่อนไม่ผ่าน ดู BLOCKED.md")
+    raise Blocked(f"{task}: preflight failed. See BLOCKED.md\n{report}")
+
+
+def settle(config, plan, task, run):
+    """Judge one attempt, log it, and record progress. Return (passed, text for the model)."""
+    tries = attempt_state(plan, task)
+    number = tries["count"] + 1
+    changed, extra = file_changes(config, plan, task, run["before"])
+    if changed:
+        text = "changed or deleted files that this task may not touch:\n" + "\n".join(changed[:20])
+        check = {"passed": False, "output": text, "report": text, "error_type": "forbidden_change"}
+    else:
+        check = run_check(config, plan, task)
+        if run.get("timeout") and not check["passed"]:
+            check["error_type"] = "timeout"
+            check["report"] += "\nThe attempt ran out of time. Do not think for long. Do the steps directly."
+    if extra:
+        print(f"WARN {task}: new files outside the allowed list: {', '.join(extra[:10])}")
+    kind = check_plan.task_info(plan.tasks[task])["kind"]
+    if check["passed"]:
+        log_attempt(config, plan, task, run, number, tries["stage"], "pass", check)
+        set_attempt_state(plan, task, None)
+        expected = check_plan.check_spec(plan.tasks[task])[1]
+        if kind == "creative":
+            plan.record(task, "~", "ผ่านตัวเลข รอคนดู", expected)
+        else:
+            plan.record(task, "x", "ผ่าน", expected)
+        return True, check["report"]
+    blocked = bool(changed) or number >= config["max_attempts"]
+    result = "violation" if changed else "blocked" if blocked else "fail"
+    log_attempt(config, plan, task, run, number, tries["stage"], result, check)
+    if blocked:
+        set_attempt_state(plan, task, {**tries, "count": number, "violation": bool(changed)})
+        rows = [row for row in ledger.read(plan.meta) if row["run"] == run["id"]]
+        history = "\n".join(f"- attempt {row['attempt']} ({row['stage']}): {row['result']} "
+                            f"{row['error_type']}, {row['sec']:.0f}s" for row in rows)
+        write_atomic(plan.folder / "BLOCKED.md",
+                     f"# BLOCKED {task}\n\n{history}\n\n````text\n{check['report']}\n````\n\n"
+                     f"Model says (not verified): {run['said'] or '-'}\n\n"
+                     f"Planner: fix only {task}, run stress --final, seal, then unblock {task}.\n")
+        plan.record(task, "!", "ติดปัญหา", "ดู BLOCKED.md")
+        raise Blocked(f"{task} stopped after attempt {number}. See BLOCKED.md\n{check['report']}")
+    # A method that ran out of time is not worth repeating.
+    repeated = bool(run.get("timeout")) or check["error_id"] == tries["error_id"]
+    stage, advice = guidance(config, plan, task, check["output"] + "\n" + run["said"], number, repeated)
+    guide = f"## The previous attempt failed\n{check['report']}\n\n## What to do now\n{advice}\n"
+    set_attempt_state(plan, task, {"count": number, "error_id": check["error_id"],
+                                   "stage": stage, "guide": guide})
+    return False, guide
+
+
+# ---------- creative ----------
+
+def load_direction(plan, task):
+    """None for a normal task."""
+    if check_plan.task_info(plan.tasks[task])["kind"] != "creative":
+        return None
+    data = load_json(plan.folder / "steps" / f"{task}.creative.json")
+    errors = creative.problems(data)
+    if errors:
+        raise SetupError(f"{task}.creative.json: {'; '.join(errors)}")
+    return data
+
+
+def pick_idea(config, model, plan, task, run=None, fresh=False):
+    """Ask for ideas once, let code choose one, and keep it for every retry."""
+    data = load_direction(plan, task)
+    if data is None:
+        return ""
+    key = hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
+    path = plan.meta / "ideas.json"
+    saved = load_json(path, {})
+    note = load_json(plan.meta / "review.json", {}).get(task, "")
+    if fresh or saved.get(task, {}).get("direction") != key:
+        reply = call_model(config, model, "idea", "Follow the brief in the attached file. JSON only.",
+                           tempfile.gettempdir(), creative.idea_sheet(data, config["ideas"], note))
+        if run:
+            add_reply(run, reply)
+        idea, notes = creative.choose(data, parse_reply(reply["text"]))
+        saved[task] = {"direction": key, "idea": idea, "reply": reply["text"][:4000]}
+        save_json(path, saved)
+        for line in notes:
+            print(f"  idea {line}")
+        print(f"{task} idea: {idea['idea']}  in {reply['in']}  out {reply['out']}  {reply['sec']:.0f}s"
+              f"  {reply['error']}", flush=True)
+    text = "\n" + creative.brief_for_work(data, saved[task]["idea"])
+    return text + (f"\n## The user asked for this change\n{note}\n" if note else "")
+
+
+# ---------- commands ----------
+
+def cmd_ping(config, args):
+    model = pick_model(config, args.model)
+    reply = call_model(config, model, "exam", PING, tempfile.gettempdir())
+    limit = config["budget"]["baseline_max_tokens"]
+    ok = not reply["error"] and "READY" in reply["text"] and reply["in"] <= limit
+    print(f"{'PASS' if ok else 'FAIL'} {model}  baseline {reply['in']} tokens (limit {limit})"
+          f"  {reply['sec']:.0f}s  reply {reply['text'][:80]!r} {reply['error']}")
+    return 0 if ok else 1
+
+
+def cmd_doctor(config, args):
+    """Check the whole installation. Changes nothing except one test session."""
+    exe = shutil.which("opencode.cmd") or shutil.which("opencode")
+
+    def opencode(*words):
+        if not exe:
+            raise SetupError("not on PATH")
+        code, out, err = run_process([exe, *words], tempfile.gettempdir(), 60)
+        if code != 0:
+            raise SetupError((err or out).strip()[-200:] or "timeout")
+        return out.strip()
+
+    def agents():
+        for name in [*config["agents"].values(), "local-runner"]:
+            verify_agent(name, Path.cwd())
+        return "installed and unchanged"
+
+    def model():
+        name = pick_model(config, args.model)
+        if name.split("#")[0] not in opencode("models").split():
+            raise SetupError(f"{name} is not in 'opencode models'. Check the provider in opencode.jsonc")
+        return name
+
+    def folder():
+        path = ledger.shared_dir(config)
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=path):
+            return str(path)
+
+    def answer():
+        name = pick_model(config, args.model)
+        reply = call_model(config, name, "exam", PING, tempfile.gettempdir())
+        if reply["error"] or "READY" not in reply["text"]:
+            raise SetupError(reply["error"] or f"unexpected reply {reply['text'][:80]!r}")
+        if reply["in"] > config["budget"]["baseline_max_tokens"]:
+            raise SetupError(f"baseline is {reply['in']} tokens, too large")
+        return f"{reply['in']} tokens, {reply['sec']:.0f}s"
+
+    def python():
+        if sys.version_info < (3, 10):
+            raise SetupError("needs Python 3.10 or newer")
+        return sys.version.split()[0]
+
+    checks = [("python", python), ("opencode", lambda: opencode("--version")), ("agents", agents),
+              ("model", model), ("ledger", folder)]
+    if not args.offline:
+        checks.append(("answer", answer))
+    bad = 0
+    for name, function in checks:
+        try:
+            print(f"PASS {name:<9} {function()}", flush=True)
+        except (SetupError, OSError) as exc:
+            bad += 1
+            print(f"FAIL {name:<9} {exc}", flush=True)
+    return 1 if bad else 0
+
+
+def cmd_packet(config, args):
+    print(Plan(args.plan).packet(args.task))
+    return 0
+
+
+def cmd_exam(config, args):
+    plan = Plan(args.plan)
+    questions = [q for q in load_exam(args.exam, plan) if q.get("bank", "main") == "main"]
+    if args.task:
+        plan.require(args.task)
+        questions = [q for q in questions if q["task"] == args.task]
+    if not questions:
+        raise SetupError("no matching questions in the main bank")
+    model = pick_model(config, args.model)
+    return 0 if run_exam(config, model, plan, questions, args.repeat or config["exam"]["repeat"])[0] else 1
+
+
+def cmd_stress(config, args):
+    plan = Plan(args.plan)
+    questions = load_exam(args.exam, plan)
+    if not args.final:
+        questions = [q for q in questions if q.get("bank", "main") == "main"]
+    elif not any(q.get("bank") == "reserve" for q in questions):
+        raise SetupError("--final needs unseen questions with \"bank\": \"reserve\"")
+    absent = [kind for kind in TYPES if kind not in {q["type"] for q in questions}]
+    if absent:
+        raise SetupError(f"stress needs every question type. Missing: {', '.join(absent)}")
+    untested = [task for task, _ in plan.rows if task not in {q["task"] for q in questions}]
+    if untested:
+        print(f"WARN no questions for: {', '.join(untested)}")
+    model = pick_model(config, args.model)
+    digest = plan.digest()
+    # Never fewer rounds than configured, because the result can unlock the seal.
+    repeat = max(args.repeat or 0, config["exam"]["stress_repeat"])
+    passed, biggest, _ = run_exam(config, model, plan, questions, repeat)
+    if args.final:
+        save_json(plan.meta / "stress.json",
+                  {"digest": digest, "passed": passed, "model": model, "largest_input": biggest,
+                   "untested": untested, "at": datetime.now().isoformat(timespec="seconds")})
+    return 0 if passed else 1
+
+
+def cmd_diet(config, args):
+    """Remove optional lines while the exam still passes."""
+    plan = Plan(args.plan)
+    plan.require(args.task)
+    questions = [q for q in load_exam(args.exam, plan)
+                 if q["task"] == args.task and q.get("bank", "main") == "main"]
+    if len(questions) < 3:
+        raise SetupError(f"diet needs at least 3 main questions about {args.task}")
+    model = pick_model(config, args.model)
+    repeat = args.repeat or config["exam"]["diet_repeat"]
+
+    def passes(omit):
+        return run_exam(config, model, plan, questions, repeat, omit, quiet=True)
+
+    ok, before, failed = passes(set())
+    if not ok:
+        print(f"FAIL the full packet does not pass yet: {', '.join(failed)}")
+        return 1
+    constants, intro = plan.optional_lines(args.task)
+    optional = list(dict.fromkeys(constants + intro))
+    omit, after = set(), before
+    if optional:
+        ok, size, _ = passes(set(optional))
+        if ok:
+            omit, after = set(optional), size
+        else:
+            for line in optional:
+                ok, size, failed = passes(omit | {line})
+                if ok:
+                    omit, after = omit | {line}, size
+                print(f"{'drop' if ok else 'keep'} {line[:90]}"
+                      + ("" if ok else f"  (needed by {', '.join(failed)})"), flush=True)
+    path = plan.meta / "diet.json"
+    diet = load_json(path, {})
+    diet[args.task] = {"task": plan.task_hash(args.task),
+                       "omit": [line for line in optional if line in omit]}
+    save_json(path, diet)
+    print(f"PASS {args.task}: {before} -> {after} tokens, dropped {len(omit)}/{len(optional)} lines")
+    for line in optional:
+        if line in omit:
+            print(f"  dropped: {line[:110]}")
+    print("Review the dropped lines: the exam only protects facts it asks about.")
+    return 0
+
+
+def cmd_seal(config, args):
+    plan = Plan(args.plan)
+    rows, errors, warns = check_plan.check(plan.folder)
+    for item in errors:
+        print("ERROR", item)
+    for item in warns:
+        print("WARN ", item)
+    if errors:
+        return 1
+    digest = plan.digest()
+    stress = load_json(plan.meta / "stress.json", {})
+    tested = bool(stress.get("passed")) and stress.get("digest") == digest
+    if not tested and not args.untested:
+        print("FAIL no passing 'stress --final' for this version of the plan (or use --untested)")
+        return 1
+    project = Path(args.project).resolve() if args.project else plan.project().resolve()
+    if not project.is_dir():
+        raise SetupError(f"project folder not found: {project}")
+    save_json(plan.meta / "plan.lock.json",
+              {"digest": digest, "project": str(project), "tested": tested,
+               "model": stress.get("model") if tested else None,
+               "at": datetime.now().isoformat(timespec="seconds")})
+    print(f"SEALED {len(rows)} tasks, {'tested' if tested else 'NOT TESTED'}, project {project}")
+    if tested and stress.get("untested"):
+        print(f"WARN no exam questions for: {', '.join(stress['untested'])}")
+    return 0
+
+
+def cmd_status(config, args):
+    plan = Plan(args.plan)
+    count = {mark: sum(1 for _, m in plan.rows if m == mark) for mark in " x~!"}
+    print(f"passed {count['x']}  waiting for a person {count['~']}  blocked {count['!']}  left {count[' ']}")
+    print(f"next: {plan.next_task() or 'DONE'}")
+    return 0
+
+
+def cmd_next(config, args):
+    """Show the next task to an interactive runner and start its clock."""
+    plan = Plan(args.plan)
+    plan.verify_seal()
+    task = plan.next_task()
+    if not task:
+        print("ALL TASKS DONE")
+        return 0
+    path = plan.meta / "open.json"
+    run = load_json(path, {})
+    if run.get("task") != task:
+        preflight(config, plan, task)
+    if run.get("task") == task:
+        run["timing_ok"] = False  # shown twice, so the time may include a pause
+    else:
+        run = {**new_run(config, plan, task, "runner", None), "task": task}
+    idea = pick_idea(config, pick_model(config), plan, task, run)
+    save_json(path, run)
+    print(plan.packet(task) + idea)
+    guide = attempt_state(plan, task)["guide"]
+    if guide:
+        print(guide)
+    print(f"When finished, run exactly:\n"
+          f'python -X utf8 "{Path(__file__).resolve()}" done "{plan.folder}" {task}')
+    return 0
+
+
+def require_next(plan, task):
+    plan.require(task)
+    upcoming = plan.next_task()
+    if task != upcoming:
+        raise SetupError(f"the next task is {upcoming or 'DONE'}, not {task}")
+
+
+def cmd_done(config, args):
+    plan = Plan(args.plan)
+    plan.verify_seal()
+    require_next(plan, args.task)
+    path = plan.meta / "open.json"
+    run = load_json(path, {})
+    if run.get("task") != args.task:
+        raise SetupError(f"{args.task} was not started. Run: next")
+    run["said"] = (args.note or "")[:400]
+    try:
+        passed, text = settle(config, plan, args.task, run)
+    except Blocked:
+        path.unlink(missing_ok=True)
+        raise
+    print(f"{'PASS' if passed else 'FAIL'} {args.task}")
+    if passed:
+        path.unlink(missing_ok=True)
+        return 0
+    # The clock of the next attempt starts now. The file snapshot stays from the first one.
+    save_json(path, {**run, "start": time.time(), "in": 0, "out": 0, "model_sec": 0.0, "work_sec": 0.0, "timing_ok": True})
+    print(text)
+    print('Then run the same done command and add: --note "cause and fix in one sentence"')
+    return 1
+
+
+def ask_worker(config, model, plan, task, packet, run):
+    """One worker session. Stops on anything that makes the result impossible to trust."""
+    state, digest = plan.state_path.read_bytes(), plan.digest()
+    reply = call_model(config, model, "work", WORK_MESSAGE, plan.project(), packet,
+                       limit=time_limit(config, plan, task), label=task)
+    add_reply(run, reply)
+    run["timeout"] = reply["timeout"]
+    print(f"{task}: {model}  in {reply['in']}  out {reply['out']}  work {reply['work_sec']:.0f}s"
+          f"  wait {reply['sec'] - reply['work_sec']:.0f}s  {reply['error']}\n  {reply['text'][-400:]}", flush=True)
+    if reply["in"] > config["budget"]["work_warn_tokens"]:
+        print(f"WARN {task}: context reached {reply['in']} tokens. Split the task or give less to read")
+    tries = attempt_state(plan, task)
+    number, stage = tries["count"] + 1, tries["stage"]
+    if plan.state_path.read_bytes() != state or plan.digest() != digest:
+        log_attempt(config, plan, task, run, number, stage, "error", {"error_type": "plan_changed"})
+        raise SetupError(f"{task}: the model changed the plan files. Stopped for review")
+    if reply["timeout"] and not reply["stopped"]:
+        log_attempt(config, plan, task, run, number, stage, "timeout", {"error_type": "timeout"})
+        # A retry would collide with the old session in the same files.
+        raise SetupError(f"{task}: timed out and the session could not be stopped. Run: opencode service restart")
+    if reply["error"] and not reply["out"] and not reply["timeout"]:
+        # A dead connection is not the model's mistake, so it does not use up an attempt.
+        raise SetupError(f"{task}: the model did not answer: {reply['error']}")
+
+
+def refine_once(config, model, plan, task, packet, run):
+    """One optional improvement of a creative result. A worse result is rolled back."""
+    text = (load_direction(plan, task) or {}).get("refine")
+    if not text or run["before"] is None or not run_check(config, plan, task)["passed"]:
+        return
+    root, allow = plan.project(), check_plan.task_info(plan.tasks[task])["allow"]
+    paths = [root / name for name in take_snapshot(config, plan, task) if guard.allowed(name, allow)]
+    if sum(path.stat().st_size for path in paths) > REFINE_BACKUP:
+        print(f"WARN {task}: result is too large to back up, so it was not refined")
+        return
+    backup = {path: path.read_bytes() for path in paths}
+    ask_worker(config, model, plan, task, f"{packet}\n## Already done\nThe task is finished and its check "
+               f"passes. Do not start again. Improve the result once:\n{text}\n", run)
+    if not run_check(config, plan, task)["passed"]:
+        for path, data in backup.items():
+            path.write_bytes(data)
+        print(f"{task}: the refinement broke the check, so the first result was restored")
+
+
+def work_task(config, model, plan, task):
+    """Give the task to the model in fresh sessions until its check passes."""
+    if not attempt_state(plan, task)["count"]:
+        preflight(config, plan, task)
+    run = new_run(config, plan, task, "work", model)
+    while True:
+        idea = pick_idea(config, model, plan, task, run)
+        packet = plan.packet(task) + idea
+        guide = attempt_state(plan, task)["guide"]
+        ask_worker(config, model, plan, task, packet + (f"\n{guide}" if guide else ""), run)
+        if idea:
+            refine_once(config, model, plan, task, packet, run)
+        passed, text = settle(config, plan, task, run)
+        print(f"{'PASS' if passed else 'FAIL'} {task}", flush=True)
+        if passed:
+            return run["id"]
+        print(text, flush=True)
+        run.update({"start": time.time(), "model_sec": 0.0, "work_sec": 0.0, "in": 0, "out": 0, "said": ""})
+
+
+def cmd_work(config, args):
+    plan = Plan(args.plan)
+    plan.verify_seal()
+    model = pick_model(config, args.model)
+    if args.task:
+        require_next(plan, args.task)
+    checkpoint = re.search(r"^\*\*(?:โหมด|MODE):\*\*\s*CHECKPOINT", plan.state, re.M)
+    task = plan.next_task()
+    if not task:
+        print("ALL TASKS DONE")
+        return 0
+    finished = set()
+    while task:
+        finished.add(work_task(config, model, plan, task))
+        following = plan.next_task()
+        if not args.all:
+            break
+        if checkpoint and following and following.split(".")[0] != task.split(".")[0]:
+            print(f"CHECKPOINT: {task.split('.')[0]} is finished. Review it before {following}")
+            break
+        task = following
+    print("\n" + ledger.report([row for row in ledger.read(plan.meta) if row["run"] in finished], True))
+    print(f"next: {plan.next_task() or 'DONE'}")
+    return 0
+
+
+def cmd_unblock(config, args):
+    plan = Plan(args.plan)
+    plan.verify_seal()
+    if dict(plan.rows).get(args.task) != "!":
+        raise SetupError(f"{args.task} is not blocked")
+    path = plan.meta / "repairs.json"
+    repairs = load_json(path, {})
+    count = 0 if args.approved else repairs.get(args.task, 0)
+    if not args.approved and attempt_state(plan, args.task).get("violation"):
+        raise SetupError(f"{args.task} changed protected files. Show the user, then use --approved")
+    if count >= config["max_repairs"]:
+        raise SetupError(f"{args.task} was repaired {count} times already. Ask the user, then use --approved")
+    save_json(path, {**repairs, args.task: count + 1})
+    set_attempt_state(plan, args.task, None)
+    (plan.meta / "open.json").unlink(missing_ok=True)
+    blocked = plan.folder / "BLOCKED.md"
+    if blocked.is_file():
+        os.replace(blocked, plan.meta / f"blocked-{args.task}-{datetime.now():%Y%m%d-%H%M%S}.md")
+    plan.record(args.task, " ", "ปลดบล็อก", "แก้แผนแล้ว")
+    print(f"{args.task} is open again")
+    return 0
+
+
+def cmd_idea(config, args):
+    """Try the idea stage alone, or draw the decisions for a person."""
+    plan = Plan(args.plan)
+    plan.require(args.task)
+    data = load_direction(plan, args.task)
+    if data is None:
+        raise SetupError(f"{args.task} is not a creative task")
+    if args.diagram:
+        print(creative.diagram(data))
+    else:
+        print(pick_idea(config, pick_model(config, args.model), plan, args.task, fresh=True))
+    return 0
+
+
+def cmd_review(config, args):
+    """A person accepts a creative result or sends it back with a note."""
+    plan = Plan(args.plan)
+    plan.verify_seal()
+    if dict(plan.rows).get(args.task) != "~":
+        raise SetupError(f"{args.task} is not waiting for a person")
+    if args.verdict == "redo" and not args.note:
+        raise SetupError('redo needs --note "what to change"')
+    notes = load_json(plan.meta / "review.json", {})
+    notes.pop(args.task, None)
+    if args.verdict == "redo":
+        notes[args.task] = args.note
+        ideas = load_json(plan.meta / "ideas.json", {})
+        ideas.pop(args.task, None)
+        save_json(plan.meta / "ideas.json", ideas)
+    save_json(plan.meta / "review.json", notes)
+    plan.record(args.task, "x" if args.verdict == "accept" else " ",
+                "คนตรวจแล้ว" if args.verdict == "accept" else "ให้ทำใหม่", args.note or "-")
+    print(f"{args.task}: {args.verdict}")
+    return 0
+
+
+def cmd_report(config, args):
+    folder = Plan(args.plan).meta if args.plan else ledger.shared_dir(config)
+    print(ledger.report(ledger.read(folder), bool(args.plan)))
+    return 0
+
+
+def cmd_learn(config, args):
+    """Print advice for the next plan. With a plan, also list fixes the model found itself."""
+    folder = ledger.shared_dir(config)
+    lines = ledger.lessons(ledger.read(folder), config["min_evidence"])
+    text = "# Lessons from measured runs\n\n" + ("\n".join(lines) or "Not enough runs yet.") + "\n"
+    write_atomic(folder / "lessons.md", text)
+    print(text)
+    if args.plan:
+        found = ledger.proposals(ledger.read(Plan(args.plan).meta))
+        print("## Candidates for playbook.json\n\n" + ("\n".join(found) or "none"))
+    return 0
+
+
+# ---------- bench ----------
+
+def bench_copy(config, plan, source, overlay, target):
+    """A clean project without the plan, plus the files that this variant prepares."""
+    ignored = {name.casefold() for name in config["ignore_dirs"]}
+    hidden = {os.path.normcase(str(path)) for path in plan_files(plan)}
+
+    def skip(folder, names):
+        return [name for name in names if name.casefold() in ignored
+                or os.path.normcase(os.path.join(folder, name)) in hidden]
+
+    shutil.copytree(source, target, ignore=skip)
+    if overlay.is_dir():
+        shutil.copytree(overlay, target, dirs_exist_ok=True)
+
+
+def bench_run(config, model, plan, task, body, source, overlay, verify, name, bench):
+    """Run one variant once in its own copy. Return (passed, work seconds, output tokens)."""
+    with tempfile.TemporaryDirectory(prefix="llm_bench_", ignore_cleanup_errors=True) as temp:
+        root = Path(temp).resolve() / "project"
+        bench_copy(config, plan, source, overlay, root)
+        before = take_snapshot(config, plan, task, root)
+        run = {"id": secrets.token_hex(4), "mode": "bench", "model": model, "start": time.time(),
+               "model_sec": 0.0, "work_sec": 0.0, "in": 0, "out": 0, "said": "", "timing_ok": True}
+        reply = call_model(config, model, "work", WORK_MESSAGE, root, plan.packet(task, body=body),
+                           limit=time_limit(config, plan, task), label=name)
+        add_reply(run, reply)
+        if reply["error"] and not reply["out"] and not reply["timeout"]:
+            raise SetupError(f"the model did not answer: {reply['error']}")
+        changed, extra = file_changes(config, plan, task, before, root)
+        check = run_check(config, plan, task, root)
+        sec = time.time() - run["start"]
+        reason = "" if check["passed"] else check["output"][-300:]
+        if reply["timeout"]:
+            reason = "timeout"
+        elif changed:
+            reason = f"changed {', '.join(changed[:5])}"
+        elif not reason and verify.is_file():
+            code, out, err = run_process([sys.executable, "-X", "utf8", str(verify)], root,
+                                         config["timeout_sec"]["check"])
+            if code != 0:
+                reason = f"verify.py: {(out + err).strip()[-300:]}"
+        log_attempt(config, plan, task, run, 1, "plan", "fail" if reason else "pass",
+                    {**check, "output": reason}, style=name, bench=bench, sec=round(sec, 1))
+        print(f"{'FAIL' if reason else 'PASS'} {name:<10} work {reply['work_sec']:>4.0f}s  wait {sec - reply['work_sec']:>3.0f}s  in {reply['in']}  out {reply['out']}"
+              + (f"  new files: {', '.join(extra[:5])}" if extra else "")
+              + (f"\n  {reason}" if reason else ""), flush=True)
+        return not reason, reply["work_sec"], reply["out"]
+
+
+def cmd_bench(config, args):
+    """Compare ways of writing one task. Quality first, then work time, confirmed by output tokens."""
+    plan, task = Plan(args.plan), args.task
+    plan.require(task)
+    folder = Path(args.variants).resolve()
+    variants = {path.stem: path.read_text(encoding="utf-8-sig") for path in sorted(folder.glob("*.md"))}
+    if len(variants) < 2:
+        raise SetupError(f"{folder} needs at least 2 variants, for example steps.md and skeleton.md")
+    if not check_plan.task_info(plan.tasks[task])["allow"]:
+        raise SetupError(f"{task} needs an allowed-files line, so bench can protect quality")
+    for name, body in variants.items():
+        if (list(check_plan.split_tasks(body)[1]) != [task]
+                or check_plan.check_spec(body) != check_plan.check_spec(plan.tasks[task])):
+            raise SetupError(f"{name}.md must hold only '## {task}' with the same check and expected value")
+    source = Path(args.fixture).resolve() if args.fixture else plan.project().resolve()
+    if not source.is_dir():
+        raise SetupError(f"folder not found: {source}")
+    size = sum(info[0] for info in guard.snapshot(source, config["ignore_dirs"]).values())
+    if size > config["bench"]["max_copy_mb"] * 1_000_000:
+        raise SetupError(f"{source} is {size / 1e6:.0f} MB. Use --fixture with a small sample")
+    for name in variants:
+        with tempfile.TemporaryDirectory(prefix="llm_bench_", ignore_cleanup_errors=True) as temp:
+            root = Path(temp).resolve() / "project"
+            bench_copy(config, plan, source, folder / name, root)
+            if run_check(config, plan, task, root)["passed"]:
+                raise SetupError(f"{name}: the check passes before any work. Use --fixture with a clean start")
+    model = pick_model(config, args.model)
+    warm = call_model(config, model, "exam", PING, tempfile.gettempdir())
+    if warm["error"]:
+        raise SetupError(f"model is not ready: {warm['error']}")
+    bench, runs = secrets.token_hex(4), args.runs or config["bench"]["runs"]
+    screen = min(config["bench"]["screen_runs"], runs)
+    times, words, failed = {name: [] for name in variants}, {name: [] for name in variants}, set()
+    for turn in range(runs):
+        order = [name for name in variants if name not in failed]
+        if turn >= screen:  # only the two fastest are worth more model time
+            order = sorted(order, key=lambda n: median(times[n][:screen]))[:2]
+        random.Random(f"{bench}-{turn}").shuffle(order)  # spreads server load evenly
+        for name in order:
+            passed, sec, out = bench_run(config, model, plan, task, variants[name], source, folder / name,
+                                    folder / "verify.py", name, bench)
+            times[name].append(sec)
+            words[name].append(out)
+            if not passed:
+                failed.add(name)
+    print("\nvariant     quality  work    fastest  slowest  tokens")
+    ranking = sorted((name for name in variants if name not in failed), key=lambda n: median(times[n]))
+    for name in [*ranking, *sorted(failed)]:
+        good = len(times[name]) - (name in failed)
+        print(f"{name:<11} {good}/{len(times[name])}      {median(times[name]):>4.0f}s"
+              f"   {min(times[name]):>4.0f}s    {max(times[name]):>4.0f}s   {median(words[name]):>6.0f}{'  OUT' if name in failed else ''}")
+    if not ranking:
+        print("FAIL no variant passed every run")
+        return 1
+    best = median(times[ranking[0]])
+    close = [name for name in ranking[1:] if median(times[name]) <= best * (1 + config["bench"]["tie_percent"] / 100)]
+    # Tokens do not depend on the network, so a time advantage without them is probably luck.
+    fewest = min(ranking, key=lambda n: median(words[n]))
+    if fewest != ranking[0] and fewest not in close:
+        print(f"INCONCLUSIVE {ranking[0]} was faster but {fewest} wrote less. Run bench again")
+        return 0
+    print(f"BEST {ranking[0]}" + (f" (too close to call against {', '.join(close)})" if close else ""))
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, function, *positional, model=False, repeat=False):
+        sub = commands.add_parser(name)
+        sub.set_defaults(function=function)
+        for item in positional:
+            sub.add_argument(item)
+        if model:
+            sub.add_argument("--model", help="must match allowed_models in config.json")
+        if repeat:
+            sub.add_argument("--repeat", type=int, choices=range(1, 21), metavar="1-20")
+        return sub
+
+    add("doctor", cmd_doctor, model=True).add_argument("--offline", action="store_true")
+    add("ping", cmd_ping, model=True)
+    add("packet", cmd_packet, "plan", "task")
+    add("exam", cmd_exam, "plan", "exam", model=True, repeat=True).add_argument("--task")
+    add("stress", cmd_stress, "plan", "exam", model=True, repeat=True).add_argument(
+        "--final", action="store_true", help="also use the reserve bank; needed for seal")
+    add("diet", cmd_diet, "plan", "exam", "task", model=True, repeat=True)
+    seal = add("seal", cmd_seal, "plan")
+    seal.add_argument("--project", help="folder where the work happens (default: plan folder)")
+    seal.add_argument("--untested", action="store_true")
+    add("status", cmd_status, "plan")
+    add("next", cmd_next, "plan")
+    add("done", cmd_done, "plan", "task").add_argument("--note")
+    work = add("work", cmd_work, "plan", model=True)
+    work.add_argument("task", nargs="?")
+    work.add_argument("--all", action="store_true")
+    add("unblock", cmd_unblock, "plan", "task").add_argument(
+        "--approved", action="store_true", help="the user agreed to continue")
+    add("idea", cmd_idea, "plan", "task", model=True).add_argument("--diagram", action="store_true")
+    review = add("review", cmd_review, "plan", "task")
+    review.add_argument("verdict", choices=("accept", "redo"))
+    review.add_argument("--note")
+    bench = add("bench", cmd_bench, "plan", "task", "variants", model=True)
+    bench.add_argument("--fixture", help="clean project to copy (default: the plan's project)")
+    bench.add_argument("--runs", type=int, choices=range(1, 21), metavar="1-20")
+    add("report", cmd_report).add_argument("plan", nargs="?")
+    add("learn", cmd_learn).add_argument("plan", nargs="?")
+    return parser
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    args = build_parser().parse_args()
+    try:
+        return args.function(load_json(CONFIG), args)
+    except Blocked as exc:
+        print(f"BLOCKED {exc}")
+        return 3
+    except KeyError as exc:
+        print(f"ERROR config.json or plan is missing {exc}")
+        return 2
+    except (SetupError, OSError, UnicodeDecodeError, re.error) as exc:
+        print(f"ERROR {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

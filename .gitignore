@@ -1,0 +1,13 @@
+__pycache__/
+.local_llm/
+ledger.jsonl
+lessons.md
+BLOCKED.md
+backups/
+# Private settings: API keys and server addresses
+opencode.json*
+/skills/run-local-plan/config.json
+/skills/run-local-plan/agents.lock.json
+*.bak
+*.backup
+/skills/run-local-plan/install.json

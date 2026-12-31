@@ -1,0 +1,21 @@
+{
+  "tasks": {
+    "P0.1": {
+      "fixes": [
+        {
+          "when": "UnicodeDecodeError|codec can't decode",
+          "check": "the encoding used to read data/names.txt",
+          "fix": "The file is cp874. Read it with encoding='cp874' and keep the output utf-8."
+        }
+      ],
+      "fallback": "Run tools/clean_safe.py instead. It is finished and tested."
+    }
+  },
+  "common": [
+    {
+      "when": "ModuleNotFoundError",
+      "check": "the import at the top of the script",
+      "fix": "Use the Python standard library only. Do not install packages."
+    }
+  ]
+}

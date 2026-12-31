@@ -1,0 +1,18 @@
+{
+  "brief": "Poster for NIGHT SHIFT, a short film about a lonely lighthouse keeper who repairs fallen stars.",
+  "locked": ["Colours: only #0b1026, #f4e9cd, #ff7a3d", "The title must be easy to read"],
+  "banned": ["gradient", "photo"],
+  "options": {
+    "layout": { "diagonal": 2, "vertical": 2, "centered": 1 },
+    "focus": { "lighthouse": 1, "star": 2, "keeper": 1 }
+  },
+  "rules": [
+    { "if": { "layout": "diagonal" }, "then": "One strong diagonal shape runs from corner to corner" },
+    { "if": { "layout": "vertical", "focus": "star" }, "then": "Only the star uses #ff7a3d" }
+  ],
+  "default": {
+    "idea": "A tall lighthouse holds a single fallen star at its top.",
+    "layout": "vertical",
+    "focus": "star"
+  }
+}

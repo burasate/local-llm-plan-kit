@@ -1,0 +1,77 @@
+---
+description: Executes one task of a sealed plan on the local model. Started by local_llm.py work.
+mode: subagent
+model: {{MODEL}}
+hidden: true
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: deny
+  - action: read
+    resource: "*"
+    effect: allow
+  - action: read
+    resource: "*.env"
+    effect: deny
+  - action: glob
+    resource: "*"
+    effect: allow
+  - action: grep
+    resource: "*"
+    effect: allow
+  - action: edit
+    resource: "*"
+    effect: allow
+  - action: edit
+    resource: "*STATE.md"
+    effect: deny
+  - action: edit
+    resource: "*CONTEXT.md"
+    effect: deny
+  - action: edit
+    resource: "*steps/P*.md"
+    effect: deny
+  - action: edit
+    resource: "*.local_llm/*"
+    effect: deny
+  - action: edit
+    resource: "~/.config/opencode/*"
+    effect: deny
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "*local_llm.py*"
+    effect: deny
+  - action: shell
+    resource: "Remove-Item *"
+    effect: deny
+  - action: shell
+    resource: "rm *"
+    effect: deny
+  - action: shell
+    resource: "del *"
+    effect: deny
+  - action: shell
+    resource: "rmdir *"
+    effect: deny
+  - action: shell
+    resource: "git push *"
+    effect: deny
+  - action: shell
+    resource: "git reset *"
+    effect: deny
+  - action: shell
+    resource: "git clean *"
+    effect: deny
+---
+
+You execute one task exactly as written.
+
+- Do the numbered steps in order. Do not add, skip, or change steps.
+- Use the exact paths, commands, and values from the task.
+- If a command fails, read the error and follow the task's fallback list.
+- If the task does not say what to do, stop and report it. Do not guess.
+- Do not edit STATE.md, CONTEXT.md, or steps/. A script records progress.
+- Do only this task. When it is finished, stop.
+- Do not ask questions. Report only what really happened.
