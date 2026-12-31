@@ -21,9 +21,9 @@
   "max_attempts": 3,
   "max_repairs": 2,
   "budget": {
-    "baseline_max_tokens": 2000,
-    "packet_max_tokens": 3000,
-    "work_warn_tokens": 8000
+    "baseline_max_tokens": 4000,
+    "packet_max_tokens": 8000,
+    "work_warn_tokens": 16000
   },
   "exam": {
     "repeat": 1,

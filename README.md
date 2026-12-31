@@ -1,4 +1,4 @@
-# local-llm-plan-kit
+# 🤖 local-llm-plan-kit
 
 **Flagship model วาง plan → local LLM execute → script verify ทุก task**
 
@@ -8,17 +8,17 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 
 > ⚠️ **Experimental 0.2.0** ทดสอบบน Windows กับ sample project เท่านั้น local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
 
-## Why
+## 💡 Why
 
 | Pain point ของ local LLM | วิธีที่ kit นี้ใช้ |
 |---|---|
-| หลุดโฟกัสเมื่อ context ใหญ่ | 1 task = 1 fresh session ส่งเฉพาะ task packet |
-| เคลมว่า done ทั้งที่ยังไม่เสร็จ | script รัน check command และอัปเดต state เอง |
-| Hallucinate เมื่อข้อมูลไม่พอ | ต้องผ่าน exam ก่อน รวมข้อที่ต้องตอบ `NOT_IN_PLAN` |
-| ติด error loop | มี playbook, fallback และ retry limit |
-| Overthinking | มี timeout ต่อ task และ interrupt session ถึงฝั่ง server |
+| หลุดโฟกัสเมื่อ context ใหญ่ | 🔁 ค่าเริ่มต้น `session: fresh` และต่อ session เดิมได้ด้วย `session: continue <key>` (auto-reset เมื่อ fail/timeout หรือ context เกินงบ) |
+| เคลมว่า done ทั้งที่ยังไม่เสร็จ | ✅ script รัน check command และอัปเดต state เอง |
+| Hallucinate เมื่อข้อมูลไม่พอ | 🧠 ต้องผ่าน exam ก่อน รวมข้อ `NOT_IN_PLAN`, `cause_effect` และให้ตอบเหตุผลสั้นๆ (`why`) |
+| ติด error loop / เหตุผลบิดเบือน | 🧩 มี playbook, fallback, retry limit และสถานะ `[?]` `BREAKDOWN` เพื่อแตกงานย่อย |
+| Overthinking | ⏱️ มี timeout ต่อ task, live polling ดูสถานะสด และ interrupt session ถึงฝั่ง server |
 
-## Quick start
+## 🚀 Quick start
 
 ### 1. Install
 
@@ -67,7 +67,7 @@ python install.py --model provider/model
 2. **Definition of done:** ผลแบบไหนถือว่าเสร็จ
 3. **Constraints:** สิ่งที่ห้ามแตะ
 
-## Workflow
+## 🔄 Workflow
 
 ```text
 /llm-manager
@@ -85,7 +85,7 @@ EXECUTE   local LLM ทำทีละ task ⇄ script verify
 REPORT    output, timing และ lessons learned
 ```
 
-### Self-healing
+### 🛠️ Self-healing
 
 เมื่อ check ไม่ผ่าน ระบบ escalate ตามลำดับ:
 
@@ -95,23 +95,23 @@ REPORT    output, timing และ lessons learned
 
 Human-in-the-loop เฉพาะเมื่อ local LLM แก้ protected file, connect model ไม่ได้ หรือ repair ครบแล้วยัง fail
 
-## Features
+## ✨ Features
 
-### Pre-flight exam
+### 📝 Pre-flight exam
 
-Question 7 types: `recall`, `paraphrase`, `fallback`, `forbidden`, `missing`, `near_miss`, `order`
+Question 8 types: `recall`, `paraphrase`, `fallback`, `forbidden`, `missing`, `near_miss`, `order`, `cause_effect`
 
 Grading เป็น deterministic เทียบกับ answer key ตรงๆ ไม่ใช้ LLM-as-a-judge และมี reserve question bank กัน plan ที่ overfit กับข้อสอบ
 
-### Context diet
+### 🥗 Context diet
 
 `diet` ตัด line ที่ไม่จำเป็นออกจาก task packet แล้ว re-run exam ถ้า score ตกจะใส่คืน
 
-### Creative mode
+### 🎨 Creative mode
 
 Flagship กำหนด art direction, constraints และ decision rules ไว้ก่อน จากนั้น local LLM brainstorm ไอเดีย script เลือกด้วย scoring แล้วค่อย execute ส่วนเรื่อง taste รอคุณ review ตอนจบ โดยไม่ block task อื่น
 
-### Learning ledger
+### 📈 Learning ledger
 
 Script log ทุก attempt แล้วสรุปเป็น lessons ให้ flagship ใช้ปรับ estimate และ plan รอบถัดไป
 
@@ -121,11 +121,11 @@ Script log ทุก attempt แล้วสรุปเป็น lessons ให
 | `wait` | startup, network latency และ queue |
 | `total` | wall-clock time ที่รอจริง |
 
-### Benchmark
+### 🏁 Benchmark
 
 `bench` ทำ A/B test ของ task เดียวกันหลาย variant ใช้ quality เป็น gate แรก fail ครั้งเดียวคือตกรอบ แล้วจึงเทียบ `work` time กับ output tokens
 
-## Early benchmark
+## 📊 Early benchmark
 
 Setup: qwen4 บน Ollama, reasoning effort `low`, งาน CSV transform
 
@@ -139,7 +139,7 @@ Pass ทุก run แต่ sample size ยังเล็ก ตัวเล�
 
 **Takeaway:** ยิ่ง local LLM ต้อง generate token น้อย งานยิ่งจบเร็ว
 
-## CLI reference
+## 🧰 CLI reference
 
 ปกติ flagship เรียกให้เอง ถ้าจะรันเอง tool อยู่ที่
 `~/.config/opencode/skills/llm-worker/scripts/local_llm.py`
@@ -160,7 +160,7 @@ python -X utf8 local_llm.py doctor
 
 ดู command ทั้งหมดด้วย `--help`
 
-## Configuration
+## ⚙️ Configuration
 
 แก้ที่ `~/.config/opencode/skills/llm-worker/config.json` custom value ไม่หายเมื่อ update
 
@@ -190,7 +190,7 @@ python -X utf8 local_llm.py doctor
 
 </details>
 
-## Security & privacy
+## 🔒 Security & privacy
 
 - **Sandbox ไม่สมบูรณ์:** file tools เขียนนอก project ไม่ได้ แต่ script ที่ local LLM เขียนเองยังทำได้
 - **Protected files:** detect หลังไฟล์ถูกแก้แล้ว ระบบ stop ให้ แต่ไม่ rollback
@@ -199,7 +199,7 @@ python -X utf8 local_llm.py doctor
 - **Local ledger:** สถิติรวมอยู่ที่ `~/.local/share/local_llm` เก็บ metrics, task type และชื่อ model ส่วน error log อยู่ใน plan folder
 - **OpenCode config:** installer ไม่อ่านและไม่แก้ `opencode.json(c)`
 
-## Update & uninstall
+## 🔄 Update & uninstall
 
 ```text
 python install.py                      update
@@ -212,7 +212,7 @@ python install.py --uninstall --purge  uninstall พร้อมลบ ledger �
 
 **Update จาก 0.1.0:** skill เปลี่ยนชื่อจาก `plan-for-local` และ `run-local-plan` installer ย้าย config ให้และลบโฟลเดอร์เก่าหลัง backup
 
-## Troubleshooting
+## 🩺 Troubleshooting
 
 | Symptom | Fix |
 |---|---|
@@ -224,7 +224,7 @@ python install.py --uninstall --purge  uninstall พร้อมลบ ledger �
 | `a plan is running now` | รอ plan จบก่อน install หรือ uninstall |
 | `wait` สูง | bottleneck อยู่ที่ network หรือ server ไม่ใช่ plan |
 
-## Project structure
+## 📁 Project structure
 
 ```text
 AGENT_INSTALL.md         install guide สำหรับ agent
@@ -239,14 +239,14 @@ examples/lab/            sample plan 4 tasks + bench variants
 tests/                   installer tests
 ```
 
-## Known limitations
+## ⚠️ Known limitations
 
 - Exam 100% แปลว่าเข้าใจ plan ไม่ได้ guarantee ว่างานจะสำเร็จ
 - Quality ของ output เชื่อได้เท่ากับ check command ใน plan
 - End-to-end ทดสอบผ่านกับ sample งาน merge CSV 1 task เท่านั้น ยังไม่ได้ทดสอบ auto-repair
 - ยังไม่ได้ทดสอบบน macOS และ Linux
 
-## Development
+## 🧪 Development
 
 ```text
 python -X utf8 -m unittest discover tests
@@ -256,6 +256,6 @@ python -X utf8 -m unittest test_local_llm
 
 Unit tests ไม่เรียก model จริง ห้าม commit `opencode.jsonc` หรือ `config.json` ของคุณ เพราะอาจมี API key
 
-## License
+## 📄 License
 
 [MIT](LICENSE)

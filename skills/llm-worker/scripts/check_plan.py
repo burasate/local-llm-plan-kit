@@ -11,7 +11,7 @@ from pathlib import Path
 
 import creative
 
-ROW = re.compile(r"^\|\s*\[([ x~!])\]\s*\|\s*(P\d+\.\d+)\s*\|", re.M)
+ROW = re.compile(r"^\|\s*\[([ x~?!])\]\s*\|\s*(P\d+\.\d+)\s*\|", re.M)
 HEAD = re.compile(r"^## (P\d+\.\d+)\b", re.M)
 FENCE = re.compile(r"^[ \t]*```(\w*)[^\n]*\n(.*?)^[ \t]*```", re.M | re.S)
 VAGUE = ["เหมาะสม", "ตามสมควร", "ถ้าจำเป็น", "ปรับให้ดี", "ลองดู", "etc.", "appropriate", "as needed"]
@@ -25,9 +25,11 @@ RANGE = re.compile(r"(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)")
 KIND = re.compile(r"^(?:ชนิด|Kind):[ \t]*([a-z][\w-]*)[ \t]*$", re.M)
 STYLE = re.compile(r"^(?:รูปแบบ|Style):[ \t]*([a-z][\w-]*)[ \t]*$", re.M)
 ESTIMATE = re.compile(r"^(?:เวลาคาด|Estimate):[ \t]*(\d+)", re.M)
+SESSION = re.compile(r"^(?:เซสชัน|Session|session):[ \t]*([^\n]+?)[ \t]*$", re.M)
+SESSION_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
 ALLOW = re.compile(r"^(?:แก้ไขได้|May change):(.*)$", re.M)
 # Lines for the planner and the ledger. The model never sees them.
-META = re.compile(r"^(?:ชนิด|Kind|รูปแบบ|Style|เวลาคาด|Estimate):[^\n]*\n", re.M)
+META = re.compile(r"^(?:ชนิด|Kind|รูปแบบ|Style|เวลาคาด|Estimate|เซสชัน|Session|session):[^\n]*\n", re.M)
 
 
 def order(task):
@@ -53,11 +55,23 @@ def duplicates(items):
     return sorted({i for i in items if items.count(i) > 1}, key=order)
 
 
+def parse_session(raw):
+    """Return (session_key or None for fresh, error message or '')."""
+    if not raw or raw.strip().lower() == "fresh":
+        return None, ""
+    parts = raw.strip().split()
+    if len(parts) == 2 and parts[0].lower() == "continue" and SESSION_KEY.fullmatch(parts[1]):
+        return parts[1], ""
+    return None, "session must be 'fresh' or 'continue <key>' (letters, digits, '.', '_', '-')"
+
+
 def task_info(section):
-    """Return the kind, style, estimated seconds and allowed files of a task."""
-    kind, style, estimate, allow = (p.search(section) for p in (KIND, STYLE, ESTIMATE, ALLOW))
+    """Return the kind, style, estimated seconds, session key and allowed files of a task."""
+    kind, style, estimate, session, allow = (p.search(section) for p in (KIND, STYLE, ESTIMATE, SESSION, ALLOW))
+    key, _ = parse_session(session.group(1) if session else "")
     return {"kind": kind.group(1) if kind else "other", "style": style.group(1) if style else "steps",
             "estimate": int(estimate.group(1)) if estimate else None,
+            "session": key,
             "allow": re.findall(r"`([^`]+)`", allow.group(1)) if allow else []}
 
 
@@ -117,6 +131,7 @@ def check(folder):
         errors.append("STATE.md: tasks are not in order")
 
     heads = []
+    session_uses = {}
     for path in steps:
         body = text[path]
         found = list(HEAD.finditer(body))
@@ -138,6 +153,13 @@ def check(folder):
                 except re.error as exc:
                     errors.append(f"{task}: invalid expected pattern: {exc}")
             info = task_info(section)
+            raw_session = SESSION.search(section)
+            if raw_session:
+                key, err = parse_session(raw_session.group(1))
+                if err:
+                    errors.append(f"{task}: {err}")
+                elif key:
+                    session_uses.setdefault(key, []).append((task, info["kind"]))
             if info["kind"] == "other":
                 warns.append(f"{task}: no kind (ชนิด / Kind), so the ledger cannot learn from it")
             if not info["allow"]:
@@ -156,6 +178,13 @@ def check(folder):
         data = load(folder / "playbook.json", errors)
         if data is not None:
             errors += [f"playbook.json: {item}" for item in playbook_problems(data, heads)]
+    for key, uses in session_uses.items():
+        if len(uses) == 1:
+            warns.append(f"{uses[0][0]}: session key '{key}' is used by only one task")
+        kinds = {kind for _, kind in uses}
+        if "creative" in kinds and len(kinds) > 1:
+            names = ", ".join(task for task, _ in uses)
+            warns.append(f"session key '{key}' mixes creative and non-creative tasks ({names})")
     for name, items in (("STATE.md", rows), ("steps/", heads)):
         for task in duplicates(items):
             errors.append(f"{name}: {task} appears more than once")

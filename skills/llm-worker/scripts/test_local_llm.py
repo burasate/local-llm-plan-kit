@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import re
 import sys
 import tempfile
 import time
@@ -483,6 +484,63 @@ class ToolTest(unittest.TestCase):
         code, _, _ = tool.run_process([sys.executable, "-c", child], self.root, 1)
         self.assertIsNone(code)
         self.assertLess(time.time() - start, 15)
+
+    def test_session_parsing_and_meta_stripping(self):
+        self.assertEqual(check_plan.parse_session("fresh"), (None, ""))
+        self.assertEqual(check_plan.parse_session("continue P2.1"), ("P2.1", ""))
+        self.assertTrue(check_plan.parse_session("contineu P2")[1])
+        self.assertTrue(check_plan.parse_session("continue bad key")[1])
+        p0 = (self.root / "steps" / "P0.md").read_text(encoding="utf-8")
+        p0 = re.sub(r"^(## P0\.1[^\n]*\n)", r"\1session: continue P0\n", p0, count=1, flags=re.M)
+        self.write("steps/P0.md", p0)
+        _, errors, warns = check_plan.check(self.root)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("only one task" in w for w in warns))
+        packet = tool.Plan(self.root).packet("P0.1")
+        self.assertNotIn("session:", packet)
+
+    def test_session_continue_and_auto_reset(self):
+        p0 = (self.root / "steps" / "P0.md").read_text(encoding="utf-8")
+        p0 = re.sub(r"^(## P0\.1[^\n]*\n)", r"\1session: continue P0\n", p0, count=1, flags=re.M)
+        self.write("steps/P0.md", p0)
+        self.run_command(tool.cmd_seal)
+        plan = tool.Plan(self.root)
+        tool.save_session(plan, "P0", "ses_keep", "P0.1", 500)
+        self.assertEqual(tool.load_sessions(plan)["P0"]["id"], "ses_keep")
+        tool.drop_session(plan, "P0")
+        self.assertNotIn("P0", tool.load_sessions(plan))
+        seen = []
+
+        def model(config, name, role, message, cwd, attachment=None, session_id=None, **_):
+            seen.append(session_id)
+            self.write("P0.txt", "ok")
+            return {"text": "", "in": self.config["budget"]["work_warn_tokens"] + 1, "out": 1,
+                    "sec": 0, "work_sec": 0, "error": "", "timeout": False,
+                    "session": session_id or "ses_new", "resumed": bool(session_id)}
+
+        with mock.patch.object(tool, "call_model", model):
+            code, out = self.run_command(tool.cmd_work, task="P0.1")
+        self.assertEqual((code, seen), (0, [None]))
+        self.assertIn("reset session 'P0'", out)
+        self.assertNotIn("P0", tool.load_sessions(plan))
+
+    def test_breakdown_status_and_next_task(self):
+        plan = tool.Plan(self.root)
+        plan.record("P0.1", "?", "BREAKDOWN", "reason drifted")
+        _, errors, _ = check_plan.check(self.root)
+        self.assertEqual(errors, [])
+        with self.assertRaises(tool.Blocked) as ctx:
+            plan.next_task()
+        self.assertIn("BREAKDOWN", str(ctx.exception))
+        with self.assertRaises(tool.Blocked):
+            self.run_command(tool.cmd_status)
+
+    def test_summarize_event_and_cause_effect_type(self):
+        self.assertIn("cause_effect", tool.TYPES)
+        ev_tool = json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": "bash", "state": {"input": {"command": "echo hi"}}}})
+        ev_text = json.dumps({"type": "text", "part": {"text": "hello  world"}})
+        self.assertEqual(tool.summarize_event(ev_tool), "tool: bash echo hi")
+        self.assertEqual(tool.summarize_event(ev_text), "text: hello world")
 
 
 if __name__ == "__main__":

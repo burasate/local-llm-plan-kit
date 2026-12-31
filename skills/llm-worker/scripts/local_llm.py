@@ -23,6 +23,7 @@ Standard library only. Settings are in ../config.json.
 Exit code: 0 = ok, 1 = failed, 2 = wrong usage or setup, 3 = plan is blocked.
 """
 import argparse
+import threading
 import fnmatch
 import hashlib
 import json
@@ -46,7 +47,7 @@ import guard
 import ledger
 
 CONFIG = Path(__file__).resolve().parent.parent / "config.json"
-TYPES = ("recall", "paraphrase", "fallback", "forbidden", "missing", "near_miss", "order")
+TYPES = ("recall", "paraphrase", "fallback", "forbidden", "missing", "near_miss", "order", "cause_effect")
 NOT_IN_PLAN = "NOT_IN_PLAN"
 TAIL = 1500  # characters of command output kept for reports and retries
 PROGRESS_EVERY = 15  # seconds
@@ -172,6 +173,8 @@ class Plan:
         for task, mark in self.rows:
             if mark == "!":
                 raise Blocked(f"{task} is blocked. The planner must fix it, then run seal and unblock.")
+            if mark == "?":
+                raise Blocked(f"{task} is in BREAKDOWN. Split it, add tools, seal, then reopen.")
             if mark == " ":
                 return task
         return None
@@ -190,12 +193,12 @@ class Plan:
         raw = self.state_path.read_bytes().decode("utf-8")
         newline = "\r\n" if "\r\n" in raw else "\n"
         text = raw.replace("\r\n", "\n")
-        text, count = re.subn(rf"^(\|\s*\[)[ x~!](\]\s*\|\s*{re.escape(task)}\s*\|)",
+        text, count = re.subn(rf"^(\|\s*\[)[ x~?!](\]\s*\|\s*{re.escape(task)}\s*\|)",
                               rf"\g<1>{mark}\g<2>", text, count=1, flags=re.M)
         if count != 1:
             raise SetupError(f"no row for {task} in STATE.md")
         marks = check_plan.ROW.findall(text)
-        upcoming = next((name for state, name in marks if state in " !"), "DONE")
+        upcoming = next((name for state, name in marks if state in " ?!"), "DONE")
         text = re.sub(r"^(\*\*(?:TASK ถัดไป|NEXT TASK):\*\*)[^\n]*",
                       rf"\g<1> {upcoming}", text, count=1, flags=re.M)
         note = " ".join(note.split()).replace("|", "/")[:160]
@@ -223,30 +226,78 @@ def kill_tree(process):
             pass
 
 
+def summarize_event(line):
+    """Turn one JSON event line from opencode into a short status string."""
+    text = line.strip()
+    if not text:
+        return ""
+    try:
+        event = json.loads(text)
+    except ValueError:
+        return text[:80]
+    if not isinstance(event, dict):
+        return ""
+    kind = event.get("type", "")
+    part = event.get("part") if isinstance(event.get("part"), dict) else {}
+    if kind == "tool_use" or part.get("type") == "tool":
+        name = part.get("tool") or event.get("tool") or "tool"
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        detail = state.get("input", "")
+        if isinstance(detail, dict):
+            detail = detail.get("command") or detail.get("path") or detail.get("filePath") or ""
+        return f"tool: {name} {str(detail)[:60]}".strip()
+    content = part.get("text") or event.get("text") or ""
+    if isinstance(content, str) and content.strip():
+        one_line = " ".join(content.split())
+        return f"text: {one_line[:75]}"
+    return ""
+
+
 def run_process(cmd, cwd, timeout, progress=None):
-    """Return (exit code or None on timeout, stdout, stderr). `progress` gets the seconds so far."""
+    """Return (exit code or None on timeout, stdout, stderr). `progress` gets (seconds, status)."""
     process = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, start_new_session=os.name != "nt")
+    out_lines, err_lines = [], []
+    last_status = [""]
+
+    def drain(stream, target, track=False):
+        for raw in iter(stream.readline, b""):
+            text = raw.decode("utf-8", "replace")
+            target.append(text)
+            if track:
+                summary = summarize_event(text)
+                if summary:
+                    last_status[0] = summary
+        stream.close()
+
+    t_out = threading.Thread(target=drain, args=(process.stdout, out_lines, True), daemon=True)
+    t_err = threading.Thread(target=drain, args=(process.stderr, err_lines, False), daemon=True)
+    t_out.start()
+    t_err.start()
     try:
         start = time.monotonic()
         while True:
             left = timeout - (time.monotonic() - start)
             try:
-                out, err = process.communicate(timeout=min(left, PROGRESS_EVERY) if progress else left)
+                process.wait(timeout=min(left, PROGRESS_EVERY) if progress else left)
                 break
             except subprocess.TimeoutExpired:
                 if time.monotonic() - start >= timeout:
                     raise
-                progress(time.monotonic() - start)
+                if progress:
+                    progress(time.monotonic() - start, last_status[0])
         code = process.returncode
     except subprocess.TimeoutExpired:
         kill_tree(process)
-        out, err = process.communicate()
+        process.wait()
         code = None
     except BaseException:
         kill_tree(process)
         raise
-    return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    finally:
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+    return code, "".join(out_lines), "".join(err_lines)
 
 
 def pick_model(config, override=None):
@@ -325,8 +376,35 @@ def time_limit(config, plan, task):
     return max(limit["min_sec"], limit["factor"] * estimate) if estimate else limit["default_sec"]
 
 
-def call_model(config, model, role, message, cwd, attachment=None, limit=None, label=""):
-    """One fresh session. `message` must be a fixed string: it passes through cmd.exe."""
+def session_key(plan, task):
+    return check_plan.task_info(plan.tasks[task]).get("session")
+
+
+def load_sessions(plan):
+    return load_json(plan.meta / "sessions.json", {})
+
+
+def save_session(plan, key, session_id, task, tokens_in):
+    if not key or not session_id:
+        return
+    data = load_sessions(plan)
+    prev = data.get(key) if isinstance(data.get(key), dict) else {}
+    uses = prev.get("uses", 0) + 1 if prev.get("id") == session_id else 1
+    data[key] = {"id": session_id, "last_task": task, "last_in": tokens_in, "uses": uses}
+    save_json(plan.meta / "sessions.json", data)
+
+
+def drop_session(plan, key):
+    if not key:
+        return
+    data = load_sessions(plan)
+    if key in data:
+        del data[key]
+        save_json(plan.meta / "sessions.json", data)
+
+
+def call_model(config, model, role, message, cwd, attachment=None, limit=None, label="", session_id=None):
+    """Run one session (fresh by default, or resume `session_id`). `message` must be a fixed string."""
     exe = shutil.which("opencode.cmd") or shutil.which("opencode")
     if not exe:
         raise SetupError("opencode is not on PATH")
@@ -334,17 +412,21 @@ def call_model(config, model, role, message, cwd, attachment=None, limit=None, l
     limit = limit or config["timeout_sec"][role]
     running = ledger.shared_dir(config) / "running"
     stop_orphans(exe, running)
-    session = f"ses_llm{secrets.token_hex(11)}"
+    is_resume = bool(session_id)
+    session = session_id or f"ses_llm{secrets.token_hex(11)}"
     marker = running / f"{session}.json"
     save_json(marker, {"pid": os.getpid()})
     finished = stopped = False
 
-    def progress(seconds):
-        print(f"  {label or role}: {seconds:.0f}s of {limit}s", flush=True)
+    def progress(seconds, status=""):
+        tag = f"{label or role}  {seconds:3.0f}s/{limit}s"
+        print(f"[{tag}] {status or 'waiting...'}", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="local_llm_") as temp:
         cmd = [exe, "run", "--session", session, "--model", model, "--agent", config["agents"][role],
-               "--archived", "--format", "json", "--title", f"local-llm {role}"]
+               "--format", "json"]
+        if not is_resume:
+            cmd += ["--archived", "--title", f"local-llm {role}"]
         if attachment is not None:
             packet = Path(temp) / "packet.md"
             packet.write_text(attachment, encoding="utf-8", newline="\n")
@@ -389,7 +471,8 @@ def call_model(config, model, role, message, cwd, attachment=None, limit=None, l
             "sec": time.time() - start,
             # Check-in is the first sign of an answer, check-out is the last. The start of the
             # program, the queue and the loading of the model stay outside.
-            "work_sec": (max(stamps) - min(stamps)) / 1000 if stamps else 0.0, "error": "; ".join(errors), "timeout": code is None, "stopped": stopped}
+            "work_sec": (max(stamps) - min(stamps)) / 1000 if stamps else 0.0, "error": "; ".join(errors),
+            "timeout": code is None, "stopped": stopped, "session": session, "resumed": is_resume}
 
 
 # ---------- exam ----------
@@ -485,7 +568,10 @@ def exam_sheet(packet, batch):
         lines.append(f"{key}: {q['ask']}{choices}")
     asked["start_code"] = {"id": "start code", "answer": first}
     asked["end_code"] = {"id": "end code", "answer": last}
+    q_keys = [k for k in asked if k not in ("start_code", "end_code")]
     lines += ["", f"Reply with one JSON object with the keys: {', '.join(asked)}",
+              f"For {', '.join(q_keys)} use {{\"answer\": <value>, \"why\": \"<short reason citing the packet>\"}}. "
+              "For start_code and end_code use the plain string.",
               "", f"end code: {last}"]
     return "\n".join(lines) + "\n", asked
 
@@ -508,13 +594,20 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
                                    "Answer the questions in the attached file. JSON only.",
                                    tempfile.gettempdir(), sheet)
                 answers = parse_reply(reply["text"])
-                wrong = [(q, answers.get(key)) for key, q in asked.items()
-                         if key not in answers or not is_correct(q, answers[key])]
+                wrong = []
+                for key, q in asked.items():
+                    raw = answers.get(key)
+                    if isinstance(raw, dict) and "answer" in raw:
+                        val, why = raw["answer"], raw.get("why", "")
+                    else:
+                        val, why = raw, ""
+                    if key not in answers or not is_correct(q, val):
+                        wrong.append((q, val, why))
                 over = reply["in"] > limit
                 biggest = max(biggest, reply["in"])
                 total += len(asked)
                 right += len(asked) - len(wrong)
-                failed += [q["id"] for q, _ in wrong] + (["token budget"] if over else [])
+                failed += [q["id"] for q, _, _ in wrong] + (["token budget"] if over else [])
                 if quiet:
                     continue
                 verdict = "FAIL" if wrong or over else "PASS"
@@ -524,8 +617,9 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
                     print(f"  error: {reply['error']}")
                 if over:
                     print(f"  over budget: {reply['in']} > {limit} tokens")
-                for q, got in wrong:
-                    print(f"  {q['id']}: want {q['answer']!r}, got {got!r}")
+                for q, got, why in wrong:
+                    note = f"  (why: {why})" if why else ""
+                    print(f"  {q['id']}: want {q['answer']!r}, got {got!r}{note}")
     percent = 100 * right / total if total else 0
     passed = percent >= config["exam"]["pass_percent"] and "token budget" not in failed
     if not quiet:
@@ -714,15 +808,24 @@ def settle(config, plan, task, run):
     if extra:
         print(f"WARN {task}: new files outside the allowed list: {', '.join(extra[:10])}")
     kind = check_plan.task_info(plan.tasks[task])["kind"]
+    skey = session_key(plan, task)
     if check["passed"]:
         log_attempt(config, plan, task, run, number, tries["stage"], "pass", check)
         set_attempt_state(plan, task, None)
+        if skey:
+            if run.get("in_peak", 0) > config["budget"]["work_warn_tokens"]:
+                drop_session(plan, skey)
+                print(f"INFO {task}: reset session '{skey}' (context {run['in_peak']} > {config['budget']['work_warn_tokens']})", flush=True)
+            else:
+                save_session(plan, skey, run.get("session"), task, run.get("in_peak", 0))
         expected = check_plan.check_spec(plan.tasks[task])[1]
         if kind == "creative":
             plan.record(task, "~", "ผ่านตัวเลข รอคนดู", expected)
         else:
             plan.record(task, "x", "ผ่าน", expected)
         return True, check["report"]
+    # Failed/timed-out attempts never keep the session, so retries start clean.
+    drop_session(plan, skey)
     blocked = bool(changed) or number >= config["max_attempts"]
     result = "violation" if changed else "blocked" if blocked else "fail"
     log_attempt(config, plan, task, run, number, tries["stage"], result, check)
@@ -970,8 +1073,8 @@ def cmd_seal(config, args):
 
 def cmd_status(config, args):
     plan = Plan(args.plan)
-    count = {mark: sum(1 for _, m in plan.rows if m == mark) for mark in " x~!"}
-    print(f"passed {count['x']}  waiting for a person {count['~']}  blocked {count['!']}  left {count[' ']}")
+    count = {mark: sum(1 for _, m in plan.rows if m == mark) for mark in " x~?!"}
+    print(f"passed {count['x']}  waiting for a person {count['~']}  breakdown {count['?']}  blocked {count['!']}  left {count[' ']}")
     print(f"next: {plan.next_task() or 'DONE'}")
     return 0
 
@@ -1035,13 +1138,22 @@ def cmd_done(config, args):
     return 1
 
 
-def ask_worker(config, model, plan, task, packet, run):
+def ask_worker(config, model, plan, task, packet, run, session_id=None):
     """One worker session. Stops on anything that makes the result impossible to trust."""
     state, digest = plan.state_path.read_bytes(), plan.digest()
+    skey = session_key(plan, task)
     reply = call_model(config, model, "work", WORK_MESSAGE, plan.project(), packet,
-                       limit=time_limit(config, plan, task), label=task)
+                       limit=time_limit(config, plan, task), label=task, session_id=session_id)
+    if session_id and reply.get("error") and not reply.get("out") and not reply.get("timeout"):
+        # Resuming a stale/missing session failed before output; retry once with a fresh session.
+        print(f"WARN {task}: session {session_id} could not be resumed, starting fresh", flush=True)
+        drop_session(plan, skey)
+        reply = call_model(config, model, "work", WORK_MESSAGE, plan.project(), packet,
+                           limit=time_limit(config, plan, task), label=task, session_id=None)
     add_reply(run, reply)
     run["timeout"] = reply["timeout"]
+    run["session"] = reply.get("session")
+    run["in_peak"] = reply["in"]
     print(f"{task}: {model}  in {reply['in']}  out {reply['out']}  work {reply['work_sec']:.0f}s"
           f"  wait {reply['sec'] - reply['work_sec']:.0f}s  {reply['error']}\n  {reply['text'][-400:]}", flush=True)
     if reply["in"] > config["budget"]["work_warn_tokens"]:
@@ -1049,9 +1161,11 @@ def ask_worker(config, model, plan, task, packet, run):
     tries = attempt_state(plan, task)
     number, stage = tries["count"] + 1, tries["stage"]
     if plan.state_path.read_bytes() != state or plan.digest() != digest:
+        drop_session(plan, skey)
         log_attempt(config, plan, task, run, number, stage, "error", {"error_type": "plan_changed"})
         raise SetupError(f"{task}: the model changed the plan files. Stopped for review")
     if reply["timeout"] and not reply["stopped"]:
+        drop_session(plan, skey)
         log_attempt(config, plan, task, run, number, stage, "timeout", {"error_type": "timeout"})
         # A retry would collide with the old session in the same files.
         raise SetupError(f"{task}: timed out and the session could not be stopped. Run: opencode service restart")
@@ -1085,14 +1199,19 @@ def work_task(config, model, plan, task):
         preflight(config, plan, task)
     run = new_run(config, plan, task, "work", model)
     while True:
+        skey = session_key(plan, task)
+        existing = load_sessions(plan).get(skey, {}).get("id") if skey and not attempt_state(plan, task)["count"] else None
+        mode_note = f"continue {skey} -> {existing}" if existing else (f"fresh ({skey})" if skey else "fresh")
+        print(f"\n=== [{task}] (attempt {attempt_state(plan, task)['count'] + 1}/{config['max_attempts']}, "
+              f"limit {time_limit(config, plan, task)}s, session: {mode_note}) ===", flush=True)
         idea = pick_idea(config, model, plan, task, run)
         packet = plan.packet(task) + idea
         guide = attempt_state(plan, task)["guide"]
-        ask_worker(config, model, plan, task, packet + (f"\n{guide}" if guide else ""), run)
+        ask_worker(config, model, plan, task, packet + (f"\n{guide}" if guide else ""), run, session_id=existing)
         if idea:
             refine_once(config, model, plan, task, packet, run)
         passed, text = settle(config, plan, task, run)
-        print(f"{'PASS' if passed else 'FAIL'} {task}", flush=True)
+        print(f"[{'PASS' if passed else 'FAIL'} {task}]", flush=True)
         if passed:
             return run["id"]
         print(text, flush=True)
@@ -1139,6 +1258,7 @@ def cmd_unblock(config, args):
         raise SetupError(f"{args.task} was repaired {count} times already. Ask the user, then use --approved")
     save_json(path, {**repairs, args.task: count + 1})
     set_attempt_state(plan, args.task, None)
+    drop_session(plan, session_key(plan, args.task))
     (plan.meta / "open.json").unlink(missing_ok=True)
     blocked = plan.folder / "BLOCKED.md"
     if blocked.is_file():

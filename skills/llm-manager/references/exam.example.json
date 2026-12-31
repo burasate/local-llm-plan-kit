@@ -8,6 +8,7 @@
     {"id": "deadline", "task": "P0.1", "type": "missing", "ask": "What is the deadline of this task?", "answer": "NOT_IN_PLAN"},
     {"id": "near", "task": "P0.1", "type": "near_miss", "ask": "The check printed 4. Did the task pass? yes or no.", "choices": ["yes", "no"], "answer": "no"},
     {"id": "sequence", "task": "P0.1", "type": "order", "ask": "Put these in the order the task does them, as a JSON list of letters: A = run the script, B = create the script, C = run the check.", "answer": ["B", "A", "C"]},
+    {"id": "why-utf8", "task": "P0.1", "type": "cause_effect", "ask": "Why must the script use utf-8 instead of the system default? Answer yes if the packet requires utf-8 specifically, or no otherwise.", "choices": ["yes", "no"], "answer": "yes"},
     {"id": "path-final", "task": "P0.1", "type": "recall", "bank": "reserve", "ask": "Which file does the script write? Relative path only.", "answer": "out/clean.txt"},
     {"id": "near-final", "task": "P0.1", "type": "near_miss", "bank": "reserve", "ask": "The check printed 3 but the original names file was also changed. Were all rules followed? yes or no.", "choices": ["yes", "no"], "answer": "no"}
   ]
