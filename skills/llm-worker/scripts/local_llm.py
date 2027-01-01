@@ -54,6 +54,10 @@ CONFIG = Path(__file__).resolve().parent.parent / "config.json"
 TYPES = ("recall", "paraphrase", "fallback", "forbidden", "missing", "near_miss", "order", "cause_effect")
 NOT_IN_PLAN = "NOT_IN_PLAN"
 TAIL = 1500  # characters of command output kept for reports and retries
+EXAM_REASKS = 1  # extra sessions for a batch when the reply does not show that the file was read
+STRAY_BRACES = re.compile(r"[\s{}]*")
+NEXT_ANSWER = re.compile(r"[\s{}]*,[\s{}]*")
+COLON = re.compile(r"\s*:\s*")
 PROGRESS_EVERY = 15  # seconds
 REFINE_BACKUP = 50_000_000  # bytes
 PREP_STALE_SEC = 21_600  # 6 hours; resets abandoned active_prep timers
@@ -565,6 +569,33 @@ def parse_reply(text):
     return data if isinstance(data, dict) else {}
 
 
+def parse_exam_reply(text, keys):
+    """Read an exam reply, also when the model put extra braces between the answers.
+
+    Small models write {"q1": {...}, {"q2": {...}}, "start_code": "..."}. Only braces are forgiven:
+    any other damage, an unknown key or a repeated key still loses the whole reply.
+    """
+    answers = parse_reply(text)
+    start, end = text.find("{"), text.rfind("}")
+    if answers or start < 0 or end < start:
+        return answers
+    body, decoder = text[start:end + 1], json.JSONDecoder()
+    found, position = {}, 0
+    while not (found and STRAY_BRACES.fullmatch(body, position)):
+        gap = (NEXT_ANSWER if found else STRAY_BRACES).match(body, position)
+        if gap is None:
+            return {}
+        try:  # each round reads one key and its value, so position always moves forward
+            key, position = decoder.raw_decode(body, gap.end())
+            colon = COLON.match(body, position)
+            if not isinstance(key, str) or key not in keys or key in found or colon is None:
+                return {}
+            found[key], position = decoder.raw_decode(body, colon.end())
+        except ValueError:
+            return {}
+    return found
+
+
 def load_exam(path, plan):
     path = Path(path).resolve()
     for folder in {plan.folder, plan.project().resolve()}:
@@ -646,25 +677,43 @@ def exam_gap(question, got):
     return "wrong_logic"
 
 
+def ask_batch(config, model, packet, batch):
+    """Return (reply, asked, answers, largest input tokens, times asked again).
+
+    A reply with neither code gives no proof that the model saw the file, so the batch is asked again in
+    a fresh session with new codes. One code alone means the context was cut: that is a real failure.
+    Whether the answers are right plays no part in this decision.
+    """
+    largest = again = 0
+    while True:
+        sheet, asked = exam_sheet(packet, batch)
+        # A neutral folder keeps project instructions out of the exam context.
+        reply = call_model(config, model, "exam",
+                           "Answer the questions in the attached file. JSON only.",
+                           tempfile.gettempdir(), sheet)
+        largest = max(largest, reply["in"])
+        text = reply["text"].casefold()
+        saw_file = any(asked[key]["answer"] in text for key in ("start_code", "end_code"))
+        if saw_file or reply["error"] or again >= EXAM_REASKS:
+            return reply, asked, parse_exam_reply(reply["text"], asked), largest, again
+        again += 1
+
+
 def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
     """Return (all passed, largest input tokens, failed question ids)."""
     limit = config["budget"]["baseline_max_tokens"] + config["budget"]["packet_max_tokens"]
     by_task = {}
     for q in questions:
         by_task.setdefault(q["task"], []).append(q)
-    right = total = biggest = 0
+    right = total = biggest = asked_again = 0
     failed = []
     gaps = {}
     for turn in range(repeat):
         for task, group in by_task.items():
             packet = plan.packet(task, omit)
             for batch in make_batches(group, config["exam"]["questions_per_call"], f"{task}-{turn}"):
-                sheet, asked = exam_sheet(packet, batch)
-                # A neutral folder keeps project instructions out of the exam context.
-                reply = call_model(config, model, "exam",
-                                   "Answer the questions in the attached file. JSON only.",
-                                   tempfile.gettempdir(), sheet)
-                answers = parse_reply(reply["text"])
+                reply, asked, answers, used, again = ask_batch(config, model, packet, batch)
+                asked_again += again
                 wrong = []
                 pass_whys = []
                 for key, q in asked.items():
@@ -677,8 +726,8 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
                         wrong.append((q, val, why))
                     elif q.get("type") == "cause_effect" and why:
                         pass_whys.append((q["id"], why))
-                over = reply["in"] > limit
-                biggest = max(biggest, reply["in"])
+                over = used > limit
+                biggest = max(biggest, used)
                 total += len(asked)
                 right += len(asked) - len(wrong)
                 failed += [q["id"] for q, _, _ in wrong] + (["token budget"] if over else [])
@@ -687,10 +736,12 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
                 verdict = "FAIL" if wrong or over else "PASS"
                 print(f"{verdict} {task} round {turn + 1}: {len(asked) - len(wrong)}/{len(asked)}"
                       f"  in {reply['in']}  out {reply['out']}  {reply['sec']:.0f}s", flush=True)
+                if again:
+                    print(f"  asked again {again}x: the reply before this one had neither code")
                 if reply["error"]:
                     print(f"  error: {reply['error']}")
                 if over:
-                    print(f"  over budget: {reply['in']} > {limit} tokens")
+                    print(f"  over budget: {used} > {limit} tokens")
                 for q, got, why in wrong:
                     gap = exam_gap(q, got)
                     gaps[gap] = gaps.get(gap, 0) + 1
@@ -703,6 +754,8 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
     if not quiet:
         print(f"{'PASS' if passed else 'FAIL'} {right}/{total} = {percent:.1f}%"
               f"  largest input {biggest} tokens  model {model}")
+        if asked_again:
+            print(f"  asked again: {asked_again} (no proof that the file was read)")
         if gaps:
             summary = ", ".join(f"{k}={v}" for k, v in sorted(gaps.items()))
             print(f"  diagnosis: {summary}")

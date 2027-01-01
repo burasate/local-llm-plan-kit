@@ -119,6 +119,69 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(tool.parse_reply('```json\n{"q1": 1}\n```'), {"q1": 1})
         self.assertEqual(tool.parse_reply("no json"), {})
 
+    def test_exam_reply_forgives_extra_braces_only(self):
+        keys = {"q1", "q2", "start_code", "end_code"}
+        want = {"q1": {"answer": "no", "why": 'see {"q2": 1}, R4'}, "q2": {"answer": ["B", "A"], "why": "x"},
+                "start_code": "aa", "end_code": "bb"}
+        q1, q2 = json.dumps(want["q1"]), json.dumps(want["q2"])
+        codes = '"start_code": "aa", "end_code": "bb"'
+        for text in (json.dumps(want),
+                     f'{{"q1": {q1}, {{"q2": {q2}, {codes}}}',               # opened before each answer
+                     f'{{"q1": {q1}, {{"q2": {q2}}}, {codes}}}',             # opened and closed
+                     f'```json\n{{"q1": {q1}}}, "q2": {q2}, {codes}}}}}\n```'):  # closed too early and twice
+            self.assertEqual(tool.parse_exam_reply(text, keys), want, text)
+        for text in ("", "no json", "{}", "}{", '{"q1": 1',
+                     '{"q1": 1}, {"q1": 2}',                 # repeated: which one counts?
+                     '{"q1": 1}, {"q9": 2}',                 # not asked
+                     '{"q1": 1} {"q2": 2}',                  # no comma
+                     '{"q1": 1}, {"q2" 2}', '{"q1": 1}, {"q2": }',
+                     '{"q1": {"answer": "a"}, q2": null, "q2b": null}'):    # seen in a real exam
+            self.assertEqual(tool.parse_exam_reply(text, keys), {}, text)
+
+    def exam(self, *replies):
+        """Run a one-question exam. Each reply is a function of the start and end code of its sheet."""
+        sent = []
+
+        def model(config, name, role, message, cwd, attachment=None, **_):
+            codes = re.findall(r"^(?:start|end) code: (\w+)$", attachment, re.M)
+            sent.append(codes)
+            reply = replies[len(sent) - 1](*codes)
+            return reply if isinstance(reply, dict) else self.reply(reply)
+
+        question = {"id": "one", "task": "P0.1", "type": "recall", "ask": "?", "answer": "yes"}
+        out = io.StringIO()
+        with mock.patch.object(tool, "call_model", model), contextlib.redirect_stdout(out):
+            result = tool.run_exam(self.config, "test/model", tool.Plan(self.root), [question], 1)
+        return result, sent, out.getvalue()
+
+    def test_exam_asks_again_only_without_proof_that_the_file_was_read(self):
+        def full(start, end, answer="yes"):
+            return json.dumps({"q1": {"answer": answer, "why": "w"}, "start_code": start, "end_code": end})
+
+        def no_codes(start, end):
+            return '{"q1": {"answer": "yes", "why": "w"}}'
+
+        result, sent, out = self.exam(no_codes, full)
+        self.assertEqual((result[0], result[2], len(sent)), (True, [], 2))
+        self.assertNotEqual(sent[0], sent[1])  # new codes, so an old reply can not pass
+        self.assertIn("asked again", out)
+
+        result, sent, _ = self.exam(no_codes, no_codes)  # never more than one extra session
+        self.assertEqual((result[0], result[2], len(sent)), (False, ["end code", "start code"], 2))
+
+        for reply in (lambda s, e: full(s, e, "wrong"),                          # a wrong answer stays wrong
+                      lambda s, e: json.dumps({"q1": "yes", "start_code": s}),   # the end was cut off
+                      lambda s, e: self.reply(out=0)):                           # the connection is down
+            result, sent, out = self.exam(reply)
+            self.assertEqual((result[0], len(sent)), (False, 1))
+            self.assertNotIn("asked again", out)
+
+    def test_exam_budget_counts_the_reply_that_was_dropped(self):
+        huge = {**self.reply("I see no file"), "in": 10 ** 9}
+        result, _, _ = self.exam(lambda s, e: huge,
+                                 lambda s, e: json.dumps({"q1": "yes", "start_code": s, "end_code": e}))
+        self.assertEqual(result, (False, 10 ** 9, ["token budget"]))
+
     def test_same_answer_is_split(self):
         questions = [{"id": str(n), "answer": 3} for n in range(3)]
         self.assertEqual([len(b) for b in tool.make_batches(questions, 4, "s")], [1, 1, 1])
