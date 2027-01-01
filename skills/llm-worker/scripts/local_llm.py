@@ -4,11 +4,13 @@ Standard library only. Settings are in ../config.json.
 
   python -X utf8 local_llm.py doctor  [--offline]
   python -X utf8 local_llm.py ping
+  python -X utf8 local_llm.py prep    start|status [<plan>] [--manager-model MODEL]
+  python -X utf8 local_llm.py probe   search|list|record|export ...
   python -X utf8 local_llm.py packet  <plan> P1.2
   python -X utf8 local_llm.py exam    <plan> <exam.json> [--task P1.2]
   python -X utf8 local_llm.py stress  <plan> <exam.json> [--final] [--quick]
   python -X utf8 local_llm.py diet    <plan> <exam.json> P1.2
-  python -X utf8 local_llm.py seal    <plan> [--project DIR] [--untested]
+  python -X utf8 local_llm.py seal    <plan> [--project DIR] [--untested] [--manager-model MODEL]
   python -X utf8 local_llm.py status  <plan>
   python -X utf8 local_llm.py next    <plan>
   python -X utf8 local_llm.py done    <plan> P1.2 [--note "cause and fix"]
@@ -45,6 +47,7 @@ from statistics import median
 import check_plan
 import creative
 import guard
+import kb
 import ledger
 
 CONFIG = Path(__file__).resolve().parent.parent / "config.json"
@@ -53,6 +56,8 @@ NOT_IN_PLAN = "NOT_IN_PLAN"
 TAIL = 1500  # characters of command output kept for reports and retries
 PROGRESS_EVERY = 15  # seconds
 REFINE_BACKUP = 50_000_000  # bytes
+PREP_STALE_SEC = 21_600  # 6 hours; resets abandoned active_prep timers
+PREP_FILE_WINDOW_SEC = 7_200  # 2 hours; fallback start inference from plan file mtimes
 PING = "Packet: the status is READY. Question: what is the status?"
 WORK_MESSAGE = ("Do the task in the attached file step by step. Use short single-step tool calls and write "
                 "one brief line before each call stating what you are doing and why. Do not overthink "
@@ -851,12 +856,245 @@ def set_attempt_state(plan, task, state):
     save_json(path, data)
 
 
+# ---------- manager prep & probe KB ----------
+
+def format_model_obj(obj, allow_id=True):
+    if isinstance(obj, str):
+        text = obj.strip()
+        return text if "/" in text else ""
+    if not isinstance(obj, dict):
+        return ""
+    provider = str(obj.get("providerID") or obj.get("provider") or "").strip()
+    model_id = str((obj.get("id") if allow_id else "") or obj.get("modelID") or "").strip()
+    variant = str(obj.get("variant") or "").strip()
+    if not model_id:
+        return ""
+    full = f"{provider}/{model_id}" if provider and "/" not in model_id else model_id
+    return f"{full}#{variant}" if variant and "#" not in full else full
+
+
+def parse_session_export(data, started_at=None):
+    """Extract manager model, human idle wait gaps, and manager tokens from OpenCode session JSON."""
+    if not isinstance(data, dict):
+        return {"model": "", "human_wait_sec": 0.0, "in": 0, "out": 0}
+    info = data.get("info") if isinstance(data.get("info"), dict) else {}
+    messages = data.get("messages") if isinstance(data.get("messages"), list) else []
+    detected = ""
+    for raw in reversed(messages):
+        msg = raw.get("info") if isinstance(raw, dict) and isinstance(raw.get("info"), dict) else raw
+        if not isinstance(msg, dict):
+            continue
+        mtype = str(msg.get("type") or msg.get("role") or "")
+        if mtype and mtype not in ("assistant", "model-switched"):
+            continue
+        detected = format_model_obj(msg.get("model"), allow_id=True) or format_model_obj(msg, allow_id=False)
+        if detected:
+            break
+    if not detected:
+        detected = format_model_obj(info.get("model"), allow_id=True) or format_model_obj(info, allow_id=False)
+
+    started_ms = int(float(started_at or 0) * 1000)
+    last_active_ms = None
+    human_wait_sec = 0.0
+    in_peak = 0
+    out_total = 0
+    for raw in messages:
+        msg = raw.get("info") if isinstance(raw, dict) and isinstance(raw.get("info"), dict) else raw
+        if not isinstance(msg, dict):
+            continue
+        mtype = str(msg.get("type") or msg.get("role") or "")
+        mtime = msg.get("time") if isinstance(msg.get("time"), dict) else {}
+        created = mtime.get("created")
+        ended = mtime.get("completed") or mtime.get("streamed") or created
+        if mtype == "assistant":
+            if isinstance(ended, (int, float)) and ended >= started_ms:
+                last_active_ms = ended if last_active_ms is None else max(last_active_ms, ended)
+            if isinstance(created, (int, float)) and created >= max(0, started_ms - 1000):
+                tok = msg.get("tokens") if isinstance(msg.get("tokens"), dict) else {}
+                cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+                used_in = int(tok.get("input") or 0) + int(cache.get("read") or 0)
+                used_out = int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
+                in_peak = max(in_peak, used_in)
+                out_total += used_out
+        elif mtype == "idle":
+            if isinstance(ended, (int, float)) and ended >= started_ms:
+                last_active_ms = ended if last_active_ms is None else max(last_active_ms, ended)
+        elif mtype == "user":
+            if isinstance(created, (int, float)) and created >= started_ms:
+                if last_active_ms is not None and created > last_active_ms:
+                    human_wait_sec += (created - last_active_ms) / 1000.0
+                last_active_ms = None
+    return {"model": detected, "human_wait_sec": round(human_wait_sec, 1), "in": in_peak, "out": out_total}
+
+
+def inspect_manager_session(config, override=None, started_at=None):
+    explicit = str(override or os.environ.get("LOCAL_LLM_MANAGER_MODEL") or config.get("manager_model") or "").strip()
+    sid = os.environ.get("OPENCODE_SESSION_ID", "").strip()
+    fallback = {"model": explicit or "unknown", "session": sid, "human_wait_sec": 0.0, "in": 0, "out": 0}
+    if not sid or not config.get("manager_session_export", True):
+        return fallback
+    exe = shutil.which("opencode.cmd") or shutil.which("opencode")
+    if not exe:
+        return fallback
+    try:
+        proc = subprocess.run([exe, "session", "export", "--sanitize", sid],
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=5)
+        if proc.returncode != 0 or not proc.stdout:
+            return fallback
+        parsed = parse_session_export(json.loads(proc.stdout.decode("utf-8", "replace")), started_at=started_at)
+        return {**parsed, "model": explicit or parsed["model"] or "unknown", "session": sid}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return fallback
+
+
+def active_prep_file(config):
+    sid = re.sub(r"[^A-Za-z0-9_-]", "_", os.environ.get("OPENCODE_SESSION_ID", "").strip()) or "default"
+    return ledger.shared_dir(config) / "active_prep" / f"{sid}.json"
+
+
+def fresh_prep(stage="initial", start=None, manager_model=""):
+    return {"run": secrets.token_hex(4), "stage": stage, "start": time.time() if start is None else float(start),
+            "probe_sec": 0.0, "verify_sec": 0.0, "exam_rounds": 0, "probes_reused": 0, "probes_recorded": 0,
+            "manager_model": str(manager_model or "")}
+
+
+def prep_meta_folder(plan_or_folder):
+    if plan_or_folder is None:
+        return None, None
+    if isinstance(plan_or_folder, Plan):
+        return plan_or_folder.folder, plan_or_folder.meta
+    root = Path(plan_or_folder).resolve()
+    return root, root / ".local_llm"
+
+
+def start_prep(config, plan=None, stage="initial", manager_model=""):
+    state = fresh_prep(stage=stage, manager_model=manager_model)
+    save_json(active_prep_file(config), state)
+    _, meta = prep_meta_folder(plan)
+    if meta is not None:
+        save_json(meta / "prep.json", state)
+    return state
+
+
+def ensure_active_prep(config):
+    path = active_prep_file(config)
+    data = load_json(path, {})
+    if not data.get("run") or time.time() - float(data.get("start", 0)) > PREP_STALE_SEC:
+        data = fresh_prep()
+        save_json(path, data)
+    return data
+
+
+def inferred_plan_start(folder):
+    now = time.time()
+    root = Path(folder)
+    candidates = [root / "STATE.md", root / "CONTEXT.md", *sorted((root / "steps").glob("P*.md"))]
+    stamps = []
+    for path in candidates:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if now - PREP_FILE_WINDOW_SEC <= mtime <= now:
+            stamps.append(mtime)
+    return min(stamps) if stamps else now
+
+
+def claim_plan_prep(config, plan_or_folder):
+    root, meta = prep_meta_folder(plan_or_folder)
+    pfile = meta / "prep.json"
+    now = time.time()
+    data = load_json(pfile, {})
+    if data.get("run") and now - float(data.get("start", 0)) <= PREP_STALE_SEC:
+        return data
+    ap = active_prep_file(config)
+    adata = load_json(ap, {})
+    if adata.get("run") and now - float(adata.get("start", 0)) <= PREP_STALE_SEC:
+        save_json(pfile, adata)
+        return adata
+    stage = "repair" if (meta / "plan.lock.json").is_file() else "initial"
+    state = fresh_prep(stage=stage, start=inferred_plan_start(root))
+    save_json(pfile, state)
+    return state
+
+
+def update_prep(config, plan=None, **deltas):
+    _, meta = prep_meta_folder(plan)
+    if meta is not None:
+        state = claim_plan_prep(config, plan)
+        target = meta / "prep.json"
+    else:
+        state = ensure_active_prep(config)
+        target = active_prep_file(config)
+    for key, val in deltas.items():
+        if key in ("probe_sec", "verify_sec"):
+            state[key] = round(float(state.get(key, 0.0)) + max(0.0, float(val)), 2)
+        elif key in ("exam_rounds", "probes_reused", "probes_recorded"):
+            state[key] = int(state.get(key, 0)) + int(val)
+    save_json(target, state)
+    if meta is not None and active_prep_file(config).is_file():
+        ap = load_json(active_prep_file(config), {})
+        if ap.get("run") == state.get("run"):
+            save_json(active_prep_file(config), state)
+    return state
+
+
+def finish_plan_prep(config, plan, task_count, worker_model=None, override_model=None):
+    prep = claim_plan_prep(config, plan)
+    prev_lock = load_json(plan.meta / "plan.lock.json", {})
+    seal_count = int(prev_lock.get("seal_count", 1 if prev_lock else 0)) + 1
+    stage = "repair" if seal_count > 1 or prep.get("stage") == "repair" else "initial"
+    now = time.time()
+    start = min(float(prep.get("start", now)), now)
+    info = inspect_manager_session(config, override=override_model or prep.get("manager_model"), started_at=start)
+    mgr_model = info["model"]
+    wall_sec = max(0.0, now - start)
+    wait_sec = min(wall_sec, max(0.0, float(info.get("human_wait_sec", 0.0))))
+    work_sec = max(0.0, wall_sec - wait_sec)
+    entry = {
+        "v": 3,
+        "plan": ledger.plan_id(plan.folder),
+        "run": prep["run"],
+        "task": "PLAN",
+        "kind": "plan",
+        "style": "-",
+        "model": worker_model or prev_lock.get("model") or config.get("model", ""),
+        "manager_model": mgr_model,
+        "mode": "plan_prep",
+        "attempt": seal_count,
+        "stage": stage,
+        "start": ledger.stamp(start),
+        "end": ledger.stamp(now),
+        "sec": round(wall_sec, 1),
+        "work_sec": round(work_sec, 1),
+        "wait_sec": round(wait_sec, 1),
+        "probe_sec": round(float(prep.get("probe_sec", 0.0)), 1),
+        "verify_sec": round(float(prep.get("verify_sec", 0.0)), 1),
+        "task_count": int(task_count),
+        "probes_reused": int(prep.get("probes_reused", 0)),
+        "probes_recorded": int(prep.get("probes_recorded", 0)),
+        "exam_rounds": int(prep.get("exam_rounds", 0)),
+        "in": int(info.get("in", 0)),
+        "out": int(info.get("out", 0)),
+        "result": "sealed",
+        "timing_ok": True,
+    }
+    ledger.append(config, plan.meta, entry)
+    (plan.meta / "prep.json").unlink(missing_ok=True)
+    ap = active_prep_file(config)
+    if ap.is_file() and load_json(ap, {}).get("run") == prep.get("run"):
+        ap.unlink(missing_ok=True)
+    return mgr_model, seal_count, entry
+
+
 def log_attempt(config, plan, task, run, number, stage, result, check, **more):
     info, end = check_plan.task_info(plan.tasks[task]), time.time()
+    mgr_model = load_json(plan.meta / "plan.lock.json", {}).get("manager_model", "")
     # An interactive runner checks in with `next` and out with `done`.
     work = end - run["start"] if run["mode"] == "runner" else run["work_sec"]
-    entry = {"v": 2, "plan": ledger.plan_id(plan.folder), "run": run["id"], "task": task,
-             "kind": info["kind"], "style": info["style"], "model": run["model"], "mode": run["mode"],
+    entry = {"v": 3, "plan": ledger.plan_id(plan.folder), "run": run["id"], "task": task,
+             "kind": info["kind"], "style": info["style"], "model": run["model"],
+             "manager_model": mgr_model, "mode": run["mode"],
              "attempt": number, "stage": stage, "start": ledger.stamp(run["start"]),
              "end": ledger.stamp(end), "sec": round(end - run["start"], 1),
              "work_sec": round(work, 1), "wait_sec": round(max(0.0, run["model_sec"] - work), 1),
@@ -910,6 +1148,7 @@ def preflight(config, plan, task):
                  f"# BLOCKED {task}\n\nThe preflight failed, so the plan does not match the real data. "
                  f"The model was not called.\n\n````text\n{report}\n````\n\n"
                  f"Planner: fix {task}, run stress --final, seal, then unblock {task}.\n")
+    start_prep(config, plan, stage="repair")
     plan.record(task, "!", "ติดปัญหา", "เช็กก่อนไม่ผ่าน ดู BLOCKED.md")
     raise Blocked(f"{task}: preflight failed. See BLOCKED.md\n{report}")
 
@@ -996,6 +1235,7 @@ def settle(config, plan, task, run):
                      f"# BLOCKED {task}\n\n{history}\n\n````text\n{check['report']}\n````\n\n"
                      f"Model says (not verified): {run['said'] or '-'}\n\n"
                      f"Planner: fix only {task}, run stress --final, seal, then unblock {task}.\n")
+        start_prep(config, plan, stage="repair")
         plan.record(task, "!", "ติดปัญหา", "ดู BLOCKED.md")
         raise Blocked(f"{task} stopped after attempt {number}. See BLOCKED.md\n{check['report']}")
     # A method that ran out of time is not worth repeating.
@@ -1128,7 +1368,10 @@ def cmd_exam(config, args):
     if not questions:
         raise SetupError("no matching questions in the main bank")
     model = pick_model(config, args.model)
-    return 0 if run_exam(config, model, plan, questions, args.repeat or config["exam"]["repeat"])[0] else 1
+    t0 = time.time()
+    passed = run_exam(config, model, plan, questions, args.repeat or config["exam"]["repeat"])[0]
+    update_prep(config, plan, verify_sec=time.time() - t0, exam_rounds=1)
+    return 0 if passed else 1
 
 
 def cmd_stress(config, args):
@@ -1148,7 +1391,9 @@ def cmd_stress(config, args):
     digest = plan.digest()
     # Fewer rounds than configured only on request, because the result can unlock the seal.
     repeat = max(args.repeat or 0, 1 if args.quick else config["exam"]["stress_repeat"])
+    t0 = time.time()
     passed, biggest, _ = run_exam(config, model, plan, questions, repeat)
+    update_prep(config, plan, verify_sec=time.time() - t0, exam_rounds=1)
     if args.final:
         save_json(plan.meta / "stress.json",
                   {"digest": digest, "passed": passed, "model": model, "largest_input": biggest, "rounds": repeat,
@@ -1166,12 +1411,14 @@ def cmd_diet(config, args):
         raise SetupError(f"diet needs at least 3 main questions about {args.task}")
     model = pick_model(config, args.model)
     repeat = args.repeat or config["exam"]["diet_repeat"]
+    t0 = time.time()
 
     def passes(omit):
         return run_exam(config, model, plan, questions, repeat, omit, quiet=True)
 
     ok, before, failed = passes(set())
     if not ok:
+        update_prep(config, plan, verify_sec=time.time() - t0, exam_rounds=1)
         print(f"FAIL the full packet does not pass yet: {', '.join(failed)}")
         return 1
     constants, intro = plan.optional_lines(args.task)
@@ -1188,6 +1435,7 @@ def cmd_diet(config, args):
                     omit, after = omit | {line}, size
                 print(f"{'drop' if ok else 'keep'} {line[:90]}"
                       + ("" if ok else f"  (needed by {', '.join(failed)})"), flush=True)
+    update_prep(config, plan, verify_sec=time.time() - t0, exam_rounds=1)
     path = plan.meta / "diet.json"
     diet = load_json(path, {})
     diet[args.task] = {"task": plan.task_hash(args.task),
@@ -1219,11 +1467,20 @@ def cmd_seal(config, args):
     if not tested and not args.untested:
         print("FAIL no passing 'stress --final' for this version of the plan (or use --untested)")
         return 1
+    worker_model = stress.get("model") if tested else config.get("model")
+    mgr_model, seal_count, prep_entry = finish_plan_prep(
+        config, plan, len(rows), worker_model=worker_model,
+        override_model=getattr(args, "manager_model", None),
+    )
     save_json(plan.meta / "plan.lock.json",
               {"digest": digest, "project": str(project), "tested": tested,
                "model": stress.get("model") if tested else None,
+               "manager_model": mgr_model, "seal_count": seal_count,
                "at": datetime.now().isoformat(timespec="seconds")})
     print(f"SEALED {len(rows)} tasks, {'tested, rounds: ' + str(stress.get('rounds', '?')) if tested else 'NOT TESTED'}, project {project}")
+    print(f"  manager {mgr_model} [{prep_entry['stage']}] | prep work {prep_entry['work_sec']:.0f}s "
+          f"(probe {prep_entry['probe_sec']:.0f}s, verify {prep_entry['verify_sec']:.0f}s) | "
+          f"wait {prep_entry['wait_sec']:.0f}s | KB reused {prep_entry['probes_reused']}")
     if tested and stress.get("untested"):
         print(f"WARN no exam questions for: {', '.join(stress['untested'])}")
     return 0
@@ -1493,14 +1750,19 @@ def cmd_review(config, args):
 
 def cmd_report(config, args):
     folder = Plan(args.plan).meta if args.plan else ledger.shared_dir(config)
-    print(ledger.report(ledger.read(folder), bool(args.plan)))
+    print(ledger.report(ledger.read(folder, include_prep=True), bool(args.plan)))
     return 0
 
 
 def cmd_learn(config, args):
     """Print advice for the next plan. With a plan, also list fixes the model found itself."""
+    if not args.plan:
+        ensure_active_prep(config)
     folder = ledger.shared_dir(config)
-    lines = ledger.lessons(ledger.read(folder), config["min_evidence"])
+    lines = ledger.lessons(ledger.read(folder, include_prep=True), config["min_evidence"])
+    kb_line = kb.topic_summary(folder)
+    if kb_line:
+        lines = [*lines, kb_line]
     text = "# Lessons from measured runs\n\n" + ("\n".join(lines) or "Not enough runs yet.") + "\n"
     write_atomic(folder / "lessons.md", text)
     print(text)
@@ -1508,6 +1770,142 @@ def cmd_learn(config, args):
         found = ledger.proposals(ledger.read(Plan(args.plan).meta))
         print("## Candidates for playbook.json\n\n" + ("\n".join(found) or "none"))
     return 0
+
+
+def cmd_prep(config, args):
+    if args.prep_action == "start":
+        if args.plan and not Path(args.plan).exists():
+            raise SetupError(f"folder not found: {args.plan}")
+        _, meta = prep_meta_folder(args.plan)
+        stage = args.stage or ("repair" if meta is not None and (meta / "plan.lock.json").is_file() else "initial")
+        state = start_prep(config, args.plan, stage=stage, manager_model=args.manager_model or "")
+        model_note = f" model={state['manager_model']}" if state["manager_model"] else ""
+        print(f"PREP STARTED run={state['run']} stage={state['stage']}{model_note}")
+        return 0
+    _, meta = prep_meta_folder(args.plan)
+    state = (load_json(meta / "prep.json", {}) if meta is not None and (meta / "prep.json").is_file()
+             else load_json(active_prep_file(config), {}))
+    if not state.get("run"):
+        print("no active manager prep timer")
+        return 0
+    elapsed = max(0.0, time.time() - float(state.get("start", time.time())))
+    print(f"PREP {state['run']} [{state.get('stage', 'initial')}]  elapsed {elapsed:.0f}s  "
+          f"probe {state.get('probe_sec', 0):.1f}s  verify {state.get('verify_sec', 0):.1f}s  "
+          f"exams {state.get('exam_rounds', 0)}  reused {state.get('probes_reused', 0)}  "
+          f"recorded {state.get('probes_recorded', 0)}")
+    return 0
+
+
+def print_probe_card(card, shared, show_snippet=False):
+    ver = f" ({card['tool_version']})" if card.get("tool_version") else ""
+    snip = f" | snippet: {card['topic']}/{card['key']}" if card.get("snippet") else ""
+    print(f"[{card['topic']}/{card['key']}] os={card.get('os', 'any')}{ver} reused={card.get('reuse_count', 0)}x{snip}")
+    print(f"  fact: {card['fact']}")
+    if card.get("gotcha"):
+        print(f"  gotcha: {card['gotcha']}")
+    if card.get("verify_cmd"):
+        print(f"  verify: {card['verify_cmd']}")
+    if show_snippet and card.get("snippet"):
+        spath = shared / card["snippet"]
+        if spath.is_file():
+            print("  code:")
+            for line in spath.read_text(encoding="utf-8").splitlines():
+                print(f"    {line}")
+
+
+def resolve_probe_project(plan_arg):
+    if not plan_arg:
+        return None
+    pdir = Path(plan_arg).resolve()
+    if not pdir.exists():
+        raise SetupError(f"folder not found: {pdir}")
+    return Plan(pdir).project().resolve() if (pdir / "STATE.md").is_file() else pdir
+
+
+def cmd_probe(config, args):
+    shared = ledger.shared_dir(config)
+    action = args.probe_action
+    try:
+        if action == "list":
+            os_filter = "*" if args.all_os else sys.platform
+            cards = kb.search_cards(shared, query="", topic=args.topic or "", current_os=os_filter,
+                                    limit=500, bump_reuse=False)
+            if not cards:
+                print("no verified probes recorded yet")
+                return 0
+            for card in cards:
+                print_probe_card(card, shared, show_snippet=False)
+            return 0
+        if action == "search":
+            t0 = time.time()
+            os_filter = "*" if args.all_os else (args.os or sys.platform)
+            cards = kb.search_cards(shared, query=args.query or "", topic=args.topic or "",
+                                    current_os=os_filter, limit=args.limit, bump_reuse=True)
+            update_prep(config, args.plan, probe_sec=time.time() - t0, probes_reused=len(cards))
+            if not cards:
+                print("no matching verified probes")
+                return 0
+            for card in cards:
+                print_probe_card(card, shared, show_snippet=args.show_snippet)
+            return 0
+        if action == "export":
+            t0 = time.time()
+            proj = (Path(args.project).resolve() if args.project
+                    else (resolve_probe_project(args.plan) or Path.cwd().resolve()))
+            if not proj.is_dir():
+                raise SetupError(f"project folder not found: {proj}")
+            dest = Path(args.dest)
+            dest = dest.resolve() if dest.is_absolute() else (proj / dest).resolve()
+            card, written = kb.export_snippet(shared, args.ref, dest, allowed_root=proj)
+            update_prep(config, args.plan, probe_sec=time.time() - t0, probes_reused=1)
+            print(f"EXPORTED [{card['topic']}/{card['key']}] -> {written}")
+            return 0
+        # action == "record"
+        proj = resolve_probe_project(args.plan)
+        cwd = Path(args.cwd).resolve() if args.cwd else (proj or Path.cwd().resolve())
+        if not cwd.is_dir():
+            raise SetupError(f"working folder not found: {cwd}")
+        snippet_code, ext = None, args.ext or "py"
+        if args.snippet_file:
+            spath = Path(args.snippet_file)
+            spath = spath.resolve() if spath.is_absolute() else (cwd / spath).resolve()
+            if not spath.is_file():
+                raise SetupError(f"snippet file not found: {spath}")
+            snippet_code = spath.read_text(encoding="utf-8-sig")
+            if not args.ext and spath.suffix:
+                ext = spath.suffix.lstrip(".")
+        t0 = time.time()
+        code, out, err = run_process(shell_command(args.cmd), cwd, config["timeout_sec"]["check"])
+        elapsed = time.time() - t0
+        verified = (code != 0) if args.expect_fail else (code == 0)
+        combined = ((out or "") + "\n" + (err or "")).strip()[-TAIL:]
+        _, meta = prep_meta_folder(args.plan)
+        if meta is not None:
+            meta.mkdir(parents=True, exist_ok=True)
+            local_row = {"at": kb.stamp(), "topic": args.topic, "key": args.key, "cmd": args.cmd,
+                         "exit_code": code, "sec": round(elapsed, 2), "verified": verified, "output": combined}
+            with (meta / "probes.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(local_row, ensure_ascii=False) + "\n")
+        update_prep(config, args.plan, probe_sec=elapsed, probes_recorded=1 if verified else 0)
+        if not verified:
+            want = "non-zero (--expect-fail)" if args.expect_fail else "0"
+            print(f"FAIL probe command exited {code} (expected {want}); not saved to shared KB")
+            if combined:
+                print(combined)
+            return 1
+        mgr = str(args.manager_model or os.environ.get("LOCAL_LLM_MANAGER_MODEL")
+                  or config.get("manager_model") or "").strip()
+        card = kb.upsert_card(
+            shared, topic=args.topic, key=args.key, fact=args.fact, gotcha=args.gotcha or "",
+            verify_cmd=args.cmd, tool_version=args.tool_version or "", target_os=args.os,
+            verified=True, kind="gotcha" if args.expect_fail else "fact",
+            snippet_code=snippet_code, ext=ext, project_root=proj or cwd, manager_model=mgr,
+        )
+        snip_note = f" snippet={card['snippet']}" if card.get("snippet") else ""
+        print(f"SAVED [{card['topic']}/{card['key']}] os={card['os']} ({elapsed:.1f}s){snip_note}")
+        return 0
+    except ValueError as exc:
+        raise SetupError(str(exc)) from exc
 
 
 # ---------- bench ----------
@@ -1597,6 +1995,7 @@ def cmd_bench(config, args):
     bench, runs = secrets.token_hex(4), args.runs or config["bench"]["runs"]
     screen = min(config["bench"]["screen_runs"], runs)
     times, words, failed = {name: [] for name in variants}, {name: [] for name in variants}, set()
+    t0 = time.time()
     for turn in range(runs):
         order = [name for name in variants if name not in failed]
         if turn >= screen:  # only the two fastest are worth more model time
@@ -1609,6 +2008,7 @@ def cmd_bench(config, args):
             words[name].append(out)
             if not passed:
                 failed.add(name)
+    update_prep(config, plan, verify_sec=time.time() - t0, exam_rounds=1)
     print("\nvariant     quality  work    fastest  slowest  tokens")
     ranking = sorted((name for name in variants if name not in failed), key=lambda n: median(times[n]))
     for name in [*ranking, *sorted(failed)]:
@@ -1647,6 +2047,57 @@ def build_parser():
 
     add("doctor", cmd_doctor, model=True).add_argument("--offline", action="store_true")
     add("ping", cmd_ping, model=True)
+    prep = commands.add_parser("prep")
+    prep_sub = prep.add_subparsers(dest="prep_action", required=True)
+    pstart = prep_sub.add_parser("start")
+    pstart.set_defaults(function=cmd_prep)
+    pstart.add_argument("plan", nargs="?")
+    pstart.add_argument("--manager-model")
+    pstart.add_argument("--stage", choices=("initial", "repair"))
+    pstat = prep_sub.add_parser("status")
+    pstat.set_defaults(function=cmd_prep)
+    pstat.add_argument("plan", nargs="?")
+
+    probe = commands.add_parser("probe")
+    probe_sub = probe.add_subparsers(dest="probe_action", required=True)
+    psearch = probe_sub.add_parser("search")
+    psearch.set_defaults(function=cmd_probe)
+    psearch.add_argument("query", nargs="?", default="")
+    psearch.add_argument("--topic")
+    psearch.add_argument("--limit", type=int, default=5)
+    psearch.add_argument("--os")
+    psearch.add_argument("--all-os", action="store_true")
+    psearch.add_argument("--show-snippet", action="store_true")
+    psearch.add_argument("--plan")
+
+    plist = probe_sub.add_parser("list")
+    plist.set_defaults(function=cmd_probe)
+    plist.add_argument("--topic")
+    plist.add_argument("--all-os", action="store_true")
+
+    prec = probe_sub.add_parser("record")
+    prec.set_defaults(function=cmd_probe)
+    prec.add_argument("--topic", required=True)
+    prec.add_argument("--key", required=True)
+    prec.add_argument("--cmd", required=True)
+    prec.add_argument("--fact", required=True)
+    prec.add_argument("--gotcha")
+    prec.add_argument("--version", dest="tool_version")
+    prec.add_argument("--os")
+    prec.add_argument("--snippet-file")
+    prec.add_argument("--ext")
+    prec.add_argument("--cwd")
+    prec.add_argument("--plan")
+    prec.add_argument("--manager-model")
+    prec.add_argument("--expect-fail", action="store_true")
+
+    pexp = probe_sub.add_parser("export")
+    pexp.set_defaults(function=cmd_probe)
+    pexp.add_argument("ref")
+    pexp.add_argument("dest")
+    pexp.add_argument("--plan")
+    pexp.add_argument("--project")
+
     add("packet", cmd_packet, "plan", "task")
     add("exam", cmd_exam, "plan", "exam", model=True, repeat=True).add_argument("--task")
     stress = add("stress", cmd_stress, "plan", "exam", model=True, repeat=True)
@@ -1656,6 +2107,7 @@ def build_parser():
     seal = add("seal", cmd_seal, "plan")
     seal.add_argument("--project", help="folder where the work happens (default: plan folder)")
     seal.add_argument("--untested", action="store_true")
+    seal.add_argument("--manager-model", help="override detected manager model name")
     add("status", cmd_status, "plan")
     add("next", cmd_next, "plan")
     add("done", cmd_done, "plan", "task").add_argument("--note")

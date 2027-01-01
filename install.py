@@ -257,9 +257,10 @@ def uninstall(target, purge, dry_run):
         clean_folders(target)
     if purge and not dry_run:
         # Only names that the kit creates, because ledger_dir can be any folder.
-        for name in ("ledger.jsonl", "lessons.md"):
+        for name in ("ledger.jsonl", "lessons.md", "probes.jsonl", "kb.md"):
             (statistics / name).unlink(missing_ok=True)
-        shutil.rmtree(statistics / "running", ignore_errors=True)
+        for folder_name in ("running", "active_prep", "snippets"):
+            shutil.rmtree(statistics / folder_name, ignore_errors=True)
         if statistics.is_dir() and not any(statistics.iterdir()):
             statistics.rmdir()
         for folder in (target / "backups").glob("local-llm-kit-*"):

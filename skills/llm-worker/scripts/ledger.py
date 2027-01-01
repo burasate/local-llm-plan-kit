@@ -11,9 +11,11 @@ from datetime import datetime
 from pathlib import Path
 from statistics import median
 
-PUBLIC = ("v", "plan", "run", "task", "kind", "style", "model", "mode", "attempt", "stage",
-          "start", "end", "sec", "work_sec", "wait_sec", "model_sec", "check_sec", "in", "out", "result", "error_type",
-          "error_id", "estimate", "timing_ok", "bench")
+PUBLIC = ("v", "plan", "run", "task", "kind", "style", "model", "manager_model", "mode", "attempt", "stage",
+          "start", "end", "sec", "work_sec", "wait_sec", "model_sec", "check_sec", "probe_sec", "verify_sec",
+          "task_count", "probes_reused", "probes_recorded", "exam_rounds",
+          "in", "out", "result", "error_type", "error_id", "estimate", "timing_ok", "bench")
+NON_WORKER_MODES = ("bench", "plan_prep")
 
 
 def shared_dir(config):
@@ -41,8 +43,8 @@ def append(config, meta, entry):
             print(f"WARN ledger not written: {exc}", file=sys.stderr)
 
 
-def read(folder):
-    path = folder / "ledger.jsonl"
+def read(folder, include_prep=False):
+    path = Path(folder) / "ledger.jsonl"
     rows = []
     if path.is_file():
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -51,21 +53,27 @@ def read(folder):
             except ValueError:
                 continue  # a line cut by a crash
             if isinstance(row, dict) and row.get("run"):
+                if not include_prep and row.get("mode") == "plan_prep":
+                    continue
                 rows.append(row)
     return rows
 
 
+def prep_runs(rows):
+    return [row for row in rows if row.get("mode") == "plan_prep"]
+
+
 def task_runs(rows):
-    """Join the attempts of one task into one result. Bench rows are left out."""
+    """Join the attempts of one task into one result. Bench and manager-prep rows are left out."""
     groups = {}
     for row in rows:
-        if row.get("mode") != "bench":
+        if row.get("mode") not in NON_WORKER_MODES:
             groups.setdefault((row.get("plan"), row["run"], row.get("task")), []).append(row)
     runs = []
     for group in groups.values():
         first, last = group[0], group[-1]
         runs.append({
-            **{key: last.get(key) for key in ("task", "kind", "style", "model", "mode", "estimate")},
+            **{key: last.get(key) for key in ("task", "kind", "style", "model", "manager_model", "mode", "estimate")},
             "start": first["start"], "end": last["end"], "attempts": last["attempt"],
             "sec": sum(row["sec"] for row in group),
             # Rows from before check-in timing have no work_sec and cannot be compared.
@@ -87,28 +95,88 @@ def by(items, *keys):
 
 def report(rows, per_task):
     runs = task_runs(rows)
+    preps = prep_runs(rows)
+    if not runs and not preps:
+        return "no finished attempts yet"
     lines = []
-    if per_task:
-        lines.append("task   check-in             check-out   work   wait  total    est  tries  result")
-        for run in runs:
-            note = "" if run["timing_ok"] else "  (time not reliable: resumed)"
-            lines.append(f"{run['task']:<6} {run['start'][:19]}  {run['end'][11:19]}  {run['work'] or 0:>6.0f} {run['wait']:>6.0f} {run['sec']:>6.0f}"
-                         f" {run['estimate'] or '-':>6} {run['attempts']:>6}  {run['result']}{note}")
-        lines.append("")
-    lines.append("kind / style / model: runs, passed first time, median work sec, median in/out tokens")
-    for (kind, style, model), group in by(runs, "kind", "style", "model"):
-        timed = [run["work"] for run in group if run["work"] is not None and run["timing_ok"] and run["result"] == "pass"]
-        first = sum(run["first_pass"] for run in group)
-        lines.append(f"  {kind} / {style} / {model}: {len(group)}, {100 * first / len(group):.0f}%, "
-                     f"{f'{median(timed):.0f}' if timed else '-'}, "
-                     f"{median(run['in'] for run in group):.0f}/{median(run['out'] for run in group):.0f}")
-    return "\n".join(lines) if runs else "no finished attempts yet"
+    if preps:
+        if per_task:
+            lines.append("manager preparation: model, stage, active work (probe / verify), wait, tasks, KB reused, in/out tokens")
+            for p in preps:
+                mgr = p.get("manager_model") or "unknown"
+                stg = p.get("stage") or "initial"
+                lines.append(
+                    f"  {mgr} [{stg}]  work {p.get('work_sec', 0):.0f}s "
+                    f"(probe {p.get('probe_sec', 0):.0f}s, verify {p.get('verify_sec', 0):.0f}s)  "
+                    f"wait {p.get('wait_sec', 0):.0f}s  total {p.get('sec', 0):.0f}s  "
+                    f"tasks {p.get('task_count', '-')}  reused {p.get('probes_reused', 0)}  "
+                    f"tokens {p.get('in', 0)}/{p.get('out', 0)}"
+                )
+            if runs:
+                prep_total = sum(p.get("work_sec", 0) for p in preps)
+                worker_total = sum(r["work"] or 0 for r in runs)
+                lines.append(f"  prep vs worker active time: {prep_total:.0f}s prep / {worker_total:.0f}s worker")
+            lines.append("")
+        else:
+            lines.append("manager preparation by model: seals, median work sec (probe / verify), median in/out tokens")
+            for (mgr, stg), group in by(preps, "manager_model", "stage"):
+                lines.append(
+                    f"  {mgr} [{stg}]: {len(group)}, "
+                    f"{median(p.get('work_sec', 0) for p in group):.0f}s "
+                    f"({median(p.get('probe_sec', 0) for p in group):.0f}s / "
+                    f"{median(p.get('verify_sec', 0) for p in group):.0f}s), "
+                    f"{median(p.get('in', 0) for p in group):.0f}/{median(p.get('out', 0) for p in group):.0f}"
+                )
+            lines.append("")
+    if runs:
+        if per_task:
+            lines.append("task   check-in             check-out   work   wait  total    est  tries  result")
+            for run in runs:
+                note = "" if run["timing_ok"] else "  (time not reliable: resumed)"
+                lines.append(f"{run['task']:<6} {run['start'][:19]}  {run['end'][11:19]}  {run['work'] or 0:>6.0f} {run['wait']:>6.0f} {run['sec']:>6.0f}"
+                             f" {run['estimate'] or '-':>6} {run['attempts']:>6}  {run['result']}{note}")
+            lines.append("")
+        lines.append("kind / style / model: runs, passed first time, median work sec, median in/out tokens")
+        for (kind, style, model), group in by(runs, "kind", "style", "model"):
+            timed = [run["work"] for run in group if run["work"] is not None and run["timing_ok"] and run["result"] == "pass"]
+            first = sum(run["first_pass"] for run in group)
+            lines.append(f"  {kind} / {style} / {model}: {len(group)}, {100 * first / len(group):.0f}%, "
+                         f"{f'{median(timed):.0f}' if timed else '-'}, "
+                         f"{median(run['in'] for run in group):.0f}/{median(run['out'] for run in group):.0f}")
+    return "\n".join(lines).rstrip()
 
 
 def lessons(rows, minimum):
     """Turn numbers into advice. Nothing is said with fewer than `minimum` runs."""
     out = []
+    preps = [
+        row for row in prep_runs(rows)
+        if row.get("manager_model") and row.get("manager_model") != "unknown" and row.get("stage", "initial") == "initial"
+    ]
+    for (mgr,), group in by(preps, "manager_model"):
+        if len(group) < minimum:
+            continue
+        med_work = median(p.get("work_sec", 0) for p in group)
+        med_probe = median(p.get("probe_sec", 0) for p in group)
+        med_verify = median(p.get("verify_sec", 0) for p in group)
+        per_task = [p["work_sec"] / p["task_count"] for p in group if p.get("task_count")]
+        per_task_txt = f", {median(per_task):.0f}s/task" if per_task else ""
+        out.append(
+            f"- Manager {mgr}: median prep {med_work:.0f}s{per_task_txt} "
+            f"(probe {med_probe:.0f}s, verify {med_verify:.0f}s, n={len(group)})."
+        )
     runs = task_runs(rows)
+    attributed = [r for r in runs if r.get("manager_model") and r.get("manager_model") not in ("-", "unknown")]
+    for (mgr, worker), group in by(attributed, "manager_model", "model"):
+        if len(group) < minimum:
+            continue
+        first = sum(r["first_pass"] for r in group)
+        timed = [r["work"] for r in group if r["work"] is not None and r["timing_ok"] and r["result"] == "pass"]
+        med_sec = f", median worker {median(timed):.0f}s" if timed else ""
+        out.append(
+            f"- Hand-off {mgr} -> {worker}: passed first time {first}/{len(group)} "
+            f"({100 * first / len(group):.0f}%){med_sec}."
+        )
     for (kind, model), group in by(runs, "kind", "model"):
         if len(group) < minimum:
             continue
@@ -124,12 +192,12 @@ def lessons(rows, minimum):
         if len(ratios) >= minimum and not 0.67 <= median(ratios) <= 1.5:
             out.append(f"- {kind} on {model}: real time was {median(ratios):.1f}x the estimate "
                        f"({len(ratios)} runs).")
-    for (stage,), group in by([r for r in rows if r.get("attempt", 1) > 1 and r.get("mode") != "bench"], "stage"):
+    for (stage,), group in by([r for r in rows if r.get("attempt", 1) > 1 and r.get("mode") not in NON_WORKER_MODES], "stage"):
         if len(group) >= minimum:
             good = sum(row["result"] == "pass" for row in group)
             out.append(f"- Retry with '{stage}' help: worked {good}/{len(group)}.")
     # Recurring error types help decide what to put into playbook.json or preflight checks.
-    failed_rows = [r for r in rows if r.get("result") != "pass" and r.get("error_type") and r.get("mode") != "bench"]
+    failed_rows = [r for r in rows if r.get("result") != "pass" and r.get("error_type") and r.get("mode") not in NON_WORKER_MODES]
     for (err,), group in by(failed_rows, "error_type"):
         if len(group) >= minimum:
             out.append(f"- Recurring error '{err}': {len(group)} times. Add a playbook fix or preflight check.")
@@ -162,7 +230,8 @@ def lessons(rows, minimum):
 def proposals(rows):
     """Failures that the model solved without a prepared fix: candidates for a playbook."""
     out = []
-    for previous, row in zip(rows, rows[1:]):
+    worker_rows = [r for r in rows if r.get("mode") not in NON_WORKER_MODES]
+    for previous, row in zip(worker_rows, worker_rows[1:]):
         if (row["run"] == previous["run"] and previous["result"] == "fail"
                 and row["result"] == "pass" and row.get("stage") == "self"):
             out.append(f"- {row['task']}: error `{(previous.get('error') or '')[-200:]}`\n"

@@ -18,6 +18,7 @@ from unittest import mock
 import check_plan
 import creative
 import guard
+import kb
 import ledger
 import local_llm as tool
 
@@ -78,6 +79,7 @@ class ToolTest(unittest.TestCase):
         self.config = tool.load_json(tool.CONFIG if tool.CONFIG.is_file() else example)
         self.config.update({"model": "test/model", "allowed_models": ["test/*"]})
         self.config["max_attempts"] = 2
+        self.config["manager_session_export"] = False
         shared = tempfile.TemporaryDirectory()
         self.addCleanup(shared.cleanup)
         self.config["ledger_dir"] = shared.name
@@ -87,7 +89,8 @@ class ToolTest(unittest.TestCase):
 
     def run_command(self, function, **values):
         defaults = {"plan": self.root, "model": None, "project": None, "untested": True,
-                    "all": False, "task": None, "note": None, "fixture": None, "runs": None, "approved": False}
+                    "all": False, "task": None, "note": None, "fixture": None, "runs": None,
+                    "approved": False, "manager_model": None}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = function(self.config, argparse.Namespace(**{**defaults, **values}))
@@ -769,6 +772,205 @@ class ToolTest(unittest.TestCase):
         self.assertIn("May change allows root-level file(s)", joined_warn)
         self.assertIn("shallow Check only tests file existence/size", joined_warn)
         self.assertIn("media deliverable in May change without container/stream/duration probe", joined_warn)
+
+    def test_session_export_human_wait_and_model_detection(self):
+        payload = {
+            "info": {"id": "ses_1", "model": {"providerID": "anthropic", "id": "claude-opus"}},
+            "messages": [
+                {
+                    "id": "msg_a1",
+                    "type": "assistant",
+                    "model": {"providerID": "gemini", "id": "gemini-4-argon", "variant": "high"},
+                    "time": {"created": 1_000_000, "completed": 1_010_000},
+                    "tokens": {"input": 2000, "output": 300, "reasoning": 50, "cache": {"read": 8000}},
+                },
+                {
+                    "id": "msg_user_after_pause",
+                    "type": "user",
+                    "time": {"created": 1_610_000},
+                },
+                {
+                    "id": "msg_a2",
+                    "type": "assistant",
+                    "model": {"providerID": "gemini", "id": "gemini-4-argon", "variant": "high"},
+                    "time": {"created": 1_611_000, "completed": 1_640_000},
+                    "tokens": {"input": 3000, "output": 400, "reasoning": 0, "cache": {"read": 9000}},
+                },
+                {
+                    "id": "msg_trailing_user",
+                    "type": "user",
+                    "time": {"created": 1_650_000},
+                },
+            ],
+        }
+        parsed = tool.parse_session_export(payload, started_at=1000.0)
+        self.assertEqual(parsed["model"], "gemini/gemini-4-argon#high")
+        self.assertEqual(parsed["human_wait_sec"], 610.0)
+        self.assertEqual((parsed["in"], parsed["out"]), (12000, 750))
+
+        v1_payload = {
+            "info": {"id": "ses_old"},
+            "messages": [{"info": {"id": "msg_old1", "role": "assistant", "providerID": "openai", "modelID": "gpt-5"}}],
+        }
+        self.assertEqual(tool.parse_session_export(v1_payload)["model"], "openai/gpt-5")
+
+    def test_manager_prep_timing_isolation_and_handoff_lessons(self):
+        self.run_command(tool.cmd_learn, plan=None)
+        code, _ = self.run_command(
+            tool.cmd_probe, probe_action="record", topic="python", key="utf8-check",
+            cmd='python -c "print(123)"', fact="Python UTF-8 mode prints 123",
+            gotcha="", tool_version="3.x", os="any", snippet_file=None, ext=None,
+            cwd=str(self.root), plan=None, expect_fail=False,
+        )
+        self.assertEqual(code, 0)
+        questions = [{"id": "q1", "task": "P0.1", "type": "recall", "bank": "main"}]
+        with mock.patch.object(tool, "load_exam", return_value=questions), mock.patch.object(
+            tool, "run_exam", return_value=(True, 100, [])
+        ):
+            ecode, _ = self.run_command(tool.cmd_exam, exam="x", repeat=1)
+        self.assertEqual(ecode, 0)
+
+        scode, sout = self.run_command(tool.cmd_seal, manager_model="gemini/gemini-4-argon#high")
+        self.assertEqual(scode, 0)
+        self.assertIn("manager gemini/gemini-4-argon#high [initial]", sout)
+
+        def worker_model(*args, **kwargs):
+            self.write("P0.txt", "ok")
+            return self.reply("done")
+
+        with mock.patch.object(tool, "call_model", worker_model):
+            self.run_command(tool.cmd_work, task="P0.1")
+
+        # Default ledger.read excludes plan_prep so worker expectations stay isolated.
+        worker_only = self.rows()
+        self.assertEqual(len(worker_only), 1)
+        self.assertEqual(worker_only[0]["manager_model"], "gemini/gemini-4-argon#high")
+
+        all_rows = ledger.read(self.root / ".local_llm", include_prep=True)
+        self.assertEqual(len(ledger.task_runs(all_rows)), 1)
+        preps = ledger.prep_runs(all_rows)
+        self.assertEqual(len(preps), 1)
+        self.assertEqual(preps[0]["stage"], "initial")
+        self.assertEqual(preps[0]["exam_rounds"], 1)
+        self.assertEqual(preps[0]["probes_recorded"], 1)
+        self.assertEqual(preps[0]["task_count"], 2)
+
+        _, rep = self.run_command(tool.cmd_report, plan=self.root)
+        self.assertIn("manager preparation:", rep)
+        self.assertIn("prep vs worker active time:", rep)
+
+        shared_text = (Path(self.config["ledger_dir"]) / "ledger.jsonl").read_text(encoding="utf-8")
+        self.assertIn("gemini/gemini-4-argon#high", shared_text)
+        self.assertNotIn(self.root.name, shared_text)
+
+        sample = [
+            *[{**preps[0], "run": f"p{i}", "work_sec": 120.0, "probe_sec": 20.0, "verify_sec": 30.0} for i in range(2)],
+            *[{**worker_only[0], "run": f"w{i}"} for i in range(2)],
+        ]
+        advice = "\n".join(ledger.lessons(sample, 2))
+        self.assertIn("Manager gemini/gemini-4-argon#high: median prep 120s", advice)
+        self.assertIn("Hand-off gemini/gemini-4-argon#high -> test/model: passed first time 2/2 (100%)", advice)
+
+    def test_repair_seal_logs_separate_stage(self):
+        self.config["max_attempts"] = 1
+        self.run_command(tool.cmd_seal, manager_model="anthropic/claude-opus")
+        self.run_command(tool.cmd_next)
+        with self.assertRaises(tool.Blocked):
+            self.run_command(tool.cmd_done, task="P0.1")
+        self.run_command(tool.cmd_seal, manager_model="anthropic/claude-opus")
+        preps = ledger.prep_runs(ledger.read(self.root / ".local_llm", include_prep=True))
+        self.assertEqual([(p["attempt"], p["stage"]) for p in preps], [(1, "initial"), (2, "repair")])
+
+    def test_probe_kb_shared_snippets_upsert_and_security(self):
+        (self.root / "tools").mkdir()
+        helper = self.root / "tools" / "probe_helper.py"
+        helper.write_text(f"# probed inside {self.root}\nprint('helper-ok')\n", encoding="utf-8")
+
+        code, out = self.run_command(
+            tool.cmd_probe, probe_action="record", topic="FFmpeg", key="stream.check",
+            cmd="python tools/probe_helper.py", fact=f"Verified output under {self.root}",
+            gotcha="Check moov atom", tool_version="7.1", os=None,
+            snippet_file=str(helper), ext=None, cwd=str(self.root), plan=str(self.root), expect_fail=False,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("SAVED [ffmpeg/stream-check]", out)
+        shared_dir = Path(self.config["ledger_dir"])
+        snip_path = shared_dir / "snippets" / "ffmpeg" / "stream-check.py"
+        self.assertTrue(snip_path.is_file())
+        self.assertIn("<PROJECT>", snip_path.read_text(encoding="utf-8"))
+        self.assertNotIn(self.root.name, snip_path.read_text(encoding="utf-8"))
+        self.assertNotIn(self.root.name, (shared_dir / "probes.jsonl").read_text(encoding="utf-8"))
+
+        # Search bumps reuse_count; upsert preserves reuse_count and updates fact in place.
+        _, sout = self.run_command(
+            tool.cmd_probe, probe_action="search", query="moov", topic="ffmpeg",
+            limit=5, os=None, all_os=False, show_snippet=True, plan=str(self.root),
+        )
+        self.assertIn("helper-ok", sout)
+        self.run_command(
+            tool.cmd_probe, probe_action="record", topic="ffmpeg", key="stream-check",
+            cmd="python tools/probe_helper.py", fact="Updated fact", gotcha="Check moov atom",
+            tool_version="7.1", os=None, snippet_file=None, ext=None,
+            cwd=str(self.root), plan=str(self.root), expect_fail=False,
+        )
+        cards = kb.load_cards(shared_dir)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual((cards[0]["fact"], cards[0]["reuse_count"]), ("Updated fact", 1))
+
+        # Export shared snippet into project, and block path traversal outside project root.
+        dest = self.root / "tools" / "reused_helper.py"
+        ecode, _ = self.run_command(
+            tool.cmd_probe, probe_action="export", ref="ffmpeg/stream-check",
+            dest="tools/reused_helper.py", plan=str(self.root), project=None,
+        )
+        self.assertEqual(ecode, 0)
+        self.assertTrue(dest.is_file())
+        with self.assertRaisesRegex(tool.SetupError, "outside project root"):
+            self.run_command(
+                tool.cmd_probe, probe_action="export", ref="ffmpeg/stream-check",
+                dest="../escape.py", plan=str(self.root), project=None,
+            )
+
+        # Unverified failing probe is rejected from shared KB unless --expect-fail is set.
+        fcode, _ = self.run_command(
+            tool.cmd_probe, probe_action="record", topic="maya", key="bad-flag",
+            cmd='python -c "import sys; sys.exit(1)"', fact="Should not save",
+            gotcha="", tool_version="", os="any", snippet_file=None, ext=None,
+            cwd=str(self.root), plan=str(self.root), expect_fail=False,
+        )
+        self.assertEqual(fcode, 1)
+        self.assertEqual(len(kb.load_cards(shared_dir)), 1)
+
+        gcode, _ = self.run_command(
+            tool.cmd_probe, probe_action="record", topic="maya", key="headless-evaldeferred",
+            cmd='python -c "import sys; sys.exit(2)"', fact="evalDeferred fails in batch",
+            gotcha="Use executeDeferred", tool_version="2025", os="any", snippet_file=None, ext=None,
+            cwd=str(self.root), plan=str(self.root), expect_fail=True,
+        )
+        self.assertEqual(gcode, 0)
+        self.assertEqual(len(kb.load_cards(shared_dir)), 2)
+
+        # Secret token and invalid Python snippet syntax are refused.
+        fake_secret = "sk-" + ("x" * 22)
+        with self.assertRaisesRegex(tool.SetupError, "secret or token"):
+            self.run_command(
+                tool.cmd_probe, probe_action="record", topic="sec", key="leak",
+                cmd='python -c "print(1)"', fact=f"token {fake_secret}",
+                gotcha="", tool_version="", os="any", snippet_file=None, ext=None,
+                cwd=str(self.root), plan=None, expect_fail=False,
+            )
+        bad_py = self.root / "tools" / "bad_syntax.py"
+        bad_py.write_text("def broken(:\n", encoding="utf-8")
+        with self.assertRaisesRegex(tool.SetupError, "syntax error"):
+            self.run_command(
+                tool.cmd_probe, probe_action="record", topic="sec", key="badpy",
+                cmd='python -c "print(1)"', fact="valid cmd bad snippet",
+                gotcha="", tool_version="", os="any", snippet_file=str(bad_py), ext="py",
+                cwd=str(self.root), plan=None, expect_fail=False,
+            )
+
+        _, lout = self.run_command(tool.cmd_learn, plan=None)
+        self.assertIn("Reusable probe KB: 2 verified fact(s), 1 shared snippet(s)", lout)
 
 
 if __name__ == "__main__":

@@ -177,8 +177,12 @@ class InstallTest(unittest.TestCase):
     def test_purge(self):
         self.install_with_own_statistics()
         self.statistics.mkdir()
-        for name in ("ledger.jsonl", "users-own.txt"):
+        for name in ("ledger.jsonl", "lessons.md", "probes.jsonl", "kb.md", "users-own.txt"):
             (self.statistics / name).write_text("x", encoding="utf-8")
+        (self.statistics / "active_prep").mkdir()
+        (self.statistics / "active_prep" / "default.json").write_text("{}", encoding="utf-8")
+        (self.statistics / "snippets" / "maya").mkdir(parents=True)
+        (self.statistics / "snippets" / "maya" / "probe.py").write_text("print(1)\n", encoding="utf-8")
         self.run_install("--uninstall", "--purge")
         self.assertEqual([path.name for path in self.statistics.iterdir()], ["users-own.txt"])
         self.assertEqual(list(self.target.glob("backups/*")), [])

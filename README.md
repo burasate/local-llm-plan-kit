@@ -6,7 +6,7 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 
 > *English: A flagship model plans, your local LLM executes, and a script verifies every task. OpenCode 2 only. To install, open this folder in OpenCode and say: "Install this repo by following AGENT_INSTALL.md".*
 
-> ⚠️ **Experimental 0.3.0** ทดสอบบน Windows กับงานจริงและ sample project แล้ว local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
+> ⚠️ **Experimental 0.4.0** ทดสอบบน Windows กับงานจริงและ sample project แล้ว local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
 
 ## 💡 Why
 
@@ -137,18 +137,20 @@ Grading เป็น deterministic เทียบกับ answer key ตรง
 
 Flagship กำหนด art direction, constraints และ decision rules ไว้ก่อน จากนั้น local LLM brainstorm ไอเดีย script เลือกด้วย scoring แล้วค่อย execute ส่วนเรื่อง taste รอคุณ review ตอนจบ โดยไม่ block task อื่น
 
-### 📈 Learning ledger
+### 📈 Learning ledger & Reusable Probe KB
 
-Script log ทุก attempt ไว้ 2 ชั้นเพื่อให้ `llm-manager` วางแผนฉลาดขึ้นเรื่อยๆ โดยไม่รั่วข้อมูลโปรเจกต์:
-- **ส่วนตัวในแผน (`<plan>/.local_llm/ledger.jsonl`):** เก็บครบทั้ง error text และคำอธิบายของโมเดล เพื่อดึงวิธีแก้ไปเติม `playbook.json`
-- **แชร์ข้ามทุกแผน (`~/.local/share/local_llm/ledger.jsonl`):** เก็บเฉพาะตัวเลขและหมวดหมู่ (hash ชื่อโปรเจกต์ทิ้ง)
+Script log ทั้งฝั่ง Manager และ Worker ไว้ 2 ชั้นเพื่อให้ `llm-manager` วางแผนฉลาดขึ้นและไม่ต้อง probe ซ้ำข้ามโปรเจกต์ โดยไม่รั่วข้อมูลลับ:
+- **ส่วนตัวในแผน (`<plan>/.local_llm/`):** เก็บครบทั้ง `ledger.jsonl` (รวม error text และคำอธิบายของโมเดลสำหรับเติม `playbook.json`) และผลรัน `probes.jsonl`
+- **แชร์ข้ามทุกแผน (`~/.local/share/local_llm/`):**
+  - `ledger.jsonl` / `lessons.md`: เก็บเฉพาะตัวเลข หมวดหมู่ ชื่อโมเดล **Manager (`manager_model`)** และเวลาเตรียมของทั้งหมด (`work_sec` หักเวลารอผู้ใช้ตอบข้าม turn, แยกย่อย `probe_sec` และ `verify_sec` จากการสอบ `exam`/`stress`/`diet`/`bench`) เทียบกับอัตราผ่านรอบแรกของ Worker
+  - `probes.jsonl` / `kb.md` / `snippets/<topic>/<key>.<ext>`: คลังความรู้จากการ probe และ **Shared Snippet Bank** ที่ผ่านการรันยืนยันจริง (`exit 0`), ตรวจ syntax อัตโนมัติ, แทนที่ path โปรเจกต์ด้วย `<PROJECT>`, และบล็อก secret/token ก่อนบันทึก ดึงกลับมาใช้ซ้ำได้ทันทีด้วย `probe search` และ `probe export`
 
-`learn` สรุปสถิติเพื่อช่วยเลือก `style` (`script`/`skeleton`/`steps`), ตั้ง `เวลาคาด`, จับ **error ที่เกิดซ้ำบ่อย**, และ **เทียบประสิทธิภาพของแต่ละ `style` จากงานจริง** รวมถึงแสดงค่ามัธยฐาน `in`/`out` token ต่อกลุ่ม
+`learn` สรุปสถิติเพื่อช่วยเลือก `style` (`script`/`skeleton`/`steps`), ตั้ง `เวลาคาด`, วัดเวลาเตรียมของและคุณภาพการส่งงาน (`Manager -> Worker`), จับ **error ที่เกิดซ้ำบ่อย**, และแสดงหัวข้อในคลังความรู้จากการ probe ที่มีอยู่
 
 | Metric | ความหมาย |
 |---|---|
-| `work` | check-in (เริ่ม response) ถึง check-out (response จบ) ใช้เทียบ performance |
-| `wait` | startup, network latency และ queue |
+| `work` | เวลาทำงานจริง (ของ Worker: check-in ถึง check-out · ของ Manager: เวลาเตรียมแผนหักช่วงรอมนุษย์ตอบ) |
+| `wait` | startup, network latency, queue หรือช่วงรอผู้ใช้ตอบคำถาม |
 | `total` | wall-clock time ที่รอจริง |
 
 ### 🏁 Benchmark

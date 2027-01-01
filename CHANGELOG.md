@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- **วัดชื่อโมเดล Manager และเวลาเตรียมของทั้งหมดใน Learning Ledger (`v: 3`):**
+  - ดึงชื่อโมเดล Manager (`provider/model#variant`) และจำนวน token จริงจาก `opencode session export --sanitize` อัตโนมัติตอน `seal` (พร้อม `--manager-model` สำหรับรันนอก OpenCode) และแปะ `manager_model` ลงทุกแถวงานของ Worker
+  - จับเวลาเตรียมแผนอัตโนมัติตั้งแต่ `learn` (หรือ `prep start`) จนถึง `seal` แยกเป็น `work_sec` (หักช่วงเวลาที่รอผู้ใช้พิมพ์ตอบข้าม turn), `probe_sec` (เวลาสำรวจระบบผ่าน `probe`), และ `verify_sec` (เวลาสอบ `exam`/`stress`/`diet`/`bench`) รวมถึงแยก stage `initial` กับ `repair` ตอนซ่อมหลัง `BLOCKED` โดยไม่ปนกับสถิติ `task_runs()` ของโมเดลเล็ก
+  - เพิ่มสรุปประสิทธิภาพการเตรียมแผนของ Manager และอัตราผ่านรอบแรกแยกตามคู่ `Manager -> Worker` ใน `report` และ `learn`
+- **คลังความรู้จากการ Probe และ Shared Snippet Bank (`kb.py` + คำสั่ง `probe`):**
+  - เพิ่มคำสั่ง `probe search`, `probe list`, `probe record`, และ `probe export` เก็บการ์ดความรู้แบบ upsert ตาม `(topic, key, os)` ลง `~/.local/share/local_llm/probes.jsonl`, `kb.md`, และ `snippets/<topic>/<key>.<ext>`
+  - บังคับผูกคำสั่งยืนยันจริง (`--cmd`) ก่อนเข้าคลังกลาง, ตรวจ syntax ของ Python snippet อัตโนมัติ, แทนที่ path โปรเจกต์/ผู้ใช้ด้วย `<PROJECT>`/`<HOME>`, และบล็อกข้อความที่มี secret/token
+  - อัปเดต `install.py --uninstall --purge` ให้ล้าง `probes.jsonl`, `kb.md`, `active_prep/`, และ `snippets/` อย่างปลอดภัยโดยไม่แตะไฟล์ส่วนตัวอื่น
+
 ## 0.3.0
 
 - **อุดช่องโหว่เชิงระบบจากงานรันจริง 12 จุด (Runtime + Plan Validator + Skills/Agents):**
