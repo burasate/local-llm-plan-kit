@@ -987,24 +987,27 @@ class ToolTest(unittest.TestCase):
             elapsed_sec=0.0, shared_rows=[], plan_rows=plan_rows, now=now,
         )
         self.assertEqual((snap["pace"], snap["source"], snap["tasks_left"]), (2.0, "plan", 2))
-        self.assertGreater(snap["task_est_sec"], 0.0)
-        self.assertEqual(snap["plan_rem_sec"], round(snap["task_est_sec"] + snap["future_sec"], 1))
+        self.assertGreater(snap["current_est_sec"], 0.0)
+        self.assertEqual(snap["rem_sec"], round(snap["current_est_sec"] + snap["future_sec"], 1))
+        self.assertNotIn("task_eta", snap)
 
-        # Live tick switches to overdue once elapsed exceeds task estimate.
+        # Live tick updates whole-plan ETA and marks "+" when current task runs past its estimate.
         tick_ok = tool.tick_eta_snapshot(snap, elapsed_sec=10.0, now=now + 10.0)
-        self.assertFalse(tick_ok["task_overdue"])
-        self.assertEqual(tick_ok["task_rem_sec"], round(snap["task_est_sec"] - 10.0, 1))
-        self.assertIn("ETA ", tool.format_eta_tick(tick_ok))
+        self.assertFalse(tick_ok["overdue"])
+        self.assertEqual(tick_ok["rem_sec"], round(snap["current_est_sec"] - 10.0 + snap["future_sec"], 1))
+        self.assertEqual(tool.format_eta_tick(tick_ok), f"ETA {tick_ok['eta_clock']}")
 
-        tick_over = tool.tick_eta_snapshot(snap, elapsed_sec=snap["task_est_sec"] + 25.0, now=now + 500.0)
-        self.assertTrue(tick_over["task_overdue"])
-        self.assertEqual(tick_over["task_overdue_sec"], 25.0)
-        self.assertIn("ETA over +25s", tool.format_eta_tick(tick_over))
+        tick_over = tool.tick_eta_snapshot(snap, elapsed_sec=snap["current_est_sec"] + 25.0, now=now + 500.0)
+        self.assertTrue(tick_over["overdue"])
+        self.assertEqual(tick_over["overdue_sec"], 25.0)
+        self.assertEqual(tool.format_eta_tick(tick_over), f"ETA {tick_over['eta_clock']}+")
 
-        # End-to-end cmd_work writes eta.json + eta.log (including progress tick) and prints ETA verbosity.
+        # End-to-end cmd_work writes eta.json + eta.log (whole-plan ETA only) and prints ETA verbosity.
         def worker_with_tick(config, name, role, message, cwd, attachment=None, on_progress=None, **_):
             if on_progress:
-                self.assertIn("ETA ", on_progress(15.0))
+                tick_text = on_progress(15.0)
+                self.assertTrue(tick_text.startswith("ETA "))
+                self.assertNotIn("plan ", tick_text)
             self.write("P0.txt", "ok")
             return self.reply("done")
 
@@ -1012,12 +1015,15 @@ class ToolTest(unittest.TestCase):
             code, out = self.run_command(tool.cmd_work, task="P0.1")
         self.assertEqual(code, 0)
         self.assertIn("📅 ETA:", out)
-        self.assertIn("⏱️  ETA task ~", out)
+        self.assertIn("⏱️  ETA:", out)
         self.assertIn("⏱️  ETA updated:", out)
+        self.assertNotIn("ETA task", out)
 
         eta_json = json.loads((self.root / ".local_llm" / "eta.json").read_text(encoding="utf-8"))
         self.assertEqual((eta_json["state"], eta_json["tasks_left"]), ("paused", 1))
+        self.assertNotIn("task_eta", eta_json)
         eta_log = (self.root / ".local_llm" / "eta.log").read_text(encoding="utf-8")
+        self.assertNotIn("task_eta", eta_log)
         for event in ("start", "task_start", "tick", "task_pass", "paused"):
             self.assertIn(event, eta_log)
 

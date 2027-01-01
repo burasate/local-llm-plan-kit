@@ -1581,8 +1581,7 @@ def build_eta_snapshot(config, plan, model, current_task=None, elapsed_sec=0.0,
     elapsed = max(0.0, float(elapsed_sec))
     overdue = bool(current_task) and elapsed > task_est
     overdue_sec = max(0.0, elapsed - task_est) if current_task else 0.0
-    task_rem = max(0.0, task_est - elapsed) if current_task else 0.0
-    plan_rem = task_rem + future_sec
+    rem_sec = (max(0.0, task_est - elapsed) if current_task else 0.0) + future_sec
     return {
         "updated_at": ledger.stamp(now),
         "state": state,
@@ -1591,64 +1590,52 @@ def build_eta_snapshot(config, plan, model, current_task=None, elapsed_sec=0.0,
         "tasks_done": done_tasks,
         "tasks_total": total_tasks,
         "tasks_left": len(open_tasks),
-        "task_elapsed_sec": round(elapsed, 1),
-        "task_est_sec": round(task_est, 1),
-        "task_rem_sec": round(task_rem, 1),
-        "task_overdue": overdue,
-        "task_overdue_sec": round(overdue_sec, 1),
-        "task_eta": ledger.stamp(now + task_rem),
-        "task_eta_clock": format_clock(now + task_rem, now),
-        "plan_rem_sec": round(plan_rem, 1),
-        "plan_eta": ledger.stamp(now + plan_rem),
-        "plan_eta_clock": format_clock(now + plan_rem, now),
+        "elapsed_sec": round(elapsed, 1),
+        "current_est_sec": round(task_est, 1),
         "future_sec": round(future_sec, 1),
+        "rem_sec": round(rem_sec, 1),
+        "overdue": overdue,
+        "overdue_sec": round(overdue_sec, 1),
+        "eta": ledger.stamp(now + rem_sec),
+        "eta_clock": format_clock(now + rem_sec, now),
         "pace": pace,
         "source": pace_src if pace_src != "estimate" or task_src == "none" else task_src,
     }
 
 
 def tick_eta_snapshot(ctx, elapsed_sec, now=None):
-    """Fast pure-arithmetic ETA update for live progress ticks (no ledger disk reads)."""
+    """Fast pure-arithmetic whole-plan ETA update for live progress ticks (no ledger disk reads)."""
     now = time.time() if now is None else float(now)
     elapsed = max(0.0, float(elapsed_sec))
-    est = float(ctx["task_est_sec"])
+    est = float(ctx["current_est_sec"])
     overdue = elapsed > est
     overdue_sec = max(0.0, elapsed - est)
-    task_rem = max(0.0, est - elapsed)
-    plan_rem = task_rem + float(ctx["future_sec"])
+    rem_sec = max(0.0, est - elapsed) + float(ctx["future_sec"])
     return {
         **ctx,
         "updated_at": ledger.stamp(now),
         "state": "running",
-        "task_elapsed_sec": round(elapsed, 1),
-        "task_rem_sec": round(task_rem, 1),
-        "task_overdue": overdue,
-        "task_overdue_sec": round(overdue_sec, 1),
-        "task_eta": ledger.stamp(now + task_rem),
-        "task_eta_clock": format_clock(now + task_rem, now),
-        "plan_rem_sec": round(plan_rem, 1),
-        "plan_eta": ledger.stamp(now + plan_rem),
-        "plan_eta_clock": format_clock(now + plan_rem, now),
+        "elapsed_sec": round(elapsed, 1),
+        "rem_sec": round(rem_sec, 1),
+        "overdue": overdue,
+        "overdue_sec": round(overdue_sec, 1),
+        "eta": ledger.stamp(now + rem_sec),
+        "eta_clock": format_clock(now + rem_sec, now),
     }
 
 
 def record_eta(plan, event, snap, note=""):
-    """Persist latest ETA snapshot (eta.json) and append one timestamped line to eta.log."""
+    """Persist latest whole-plan ETA snapshot (eta.json) and append one timestamped line to eta.log."""
     plan.meta.mkdir(parents=True, exist_ok=True)
     save_json(plan.meta / "eta.json", snap)
     ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     task = snap.get("task") or "-"
-    task_part = (
-        f"over +{format_duration(snap['task_overdue_sec'])}"
-        if snap.get("task_overdue")
-        else f"task_eta {snap.get('task_eta_clock', '-')}"
-    )
-    plus = "+" if snap.get("task_overdue") else ""
+    plus = "+" if snap.get("overdue") else ""
+    over = f", +{format_duration(snap['overdue_sec'])}" if snap.get("overdue") else ""
     line = (
         f"{ts} | {event:<10} | {task:<6} | "
-        f"{format_duration(snap.get('task_elapsed_sec', 0))}/{format_duration(snap.get('task_est_sec', 0))} | "
-        f"{task_part} | plan_eta {snap.get('plan_eta_clock', '-')}{plus} | "
-        f"{snap.get('tasks_left', 0)} left (~{format_duration(snap.get('plan_rem_sec', 0))}) | "
+        f"eta {snap.get('eta_clock', '-')}{plus} | "
+        f"{snap.get('tasks_left', 0)} left (~{format_duration(snap.get('rem_sec', 0))}{over}) | "
         f"pace {snap.get('pace', 1.0):.2f}x [{snap.get('source', 'estimate')}]"
         + (f" | {note}" if note else "")
     )
@@ -1658,10 +1645,8 @@ def record_eta(plan, event, snap, note=""):
 
 
 def format_eta_tick(snap):
-    plus = "+" if snap.get("task_overdue") else ""
-    if snap.get("task_overdue"):
-        return f"ETA over +{format_duration(snap['task_overdue_sec'])} | plan {snap['plan_eta_clock']}{plus}"
-    return f"ETA {snap['task_eta_clock']} (plan {snap['plan_eta_clock']})"
+    plus = "+" if snap.get("overdue") else ""
+    return f"ETA {snap['eta_clock']}{plus}"
 
 
 def cmd_status(config, args):
@@ -1673,8 +1658,8 @@ def cmd_status(config, args):
     if count[" "] > 0:
         model = load_json(plan.meta / "plan.lock.json", {}).get("model") or config.get("model", "")
         snap = build_eta_snapshot(config, plan, model, current_task=upcoming, state="status")
-        print(f"eta: {snap['tasks_left']} left (~{format_duration(snap['plan_rem_sec'])}, "
-              f"pace {snap['pace']:.2f}x [{snap['source']}]) -> finish ~{snap['plan_eta_clock']}")
+        print(f"eta: {snap['tasks_left']} left (~{format_duration(snap['rem_sec'])}, "
+              f"pace {snap['pace']:.2f}x [{snap['source']}]) -> finish ~{snap['eta_clock']}")
     return 0
 
 
@@ -1836,9 +1821,8 @@ def work_task(config, model, plan, task, shared_rows=None):
         print("------------------------------------", flush=True)
         print(f"🚀 === [{task}] model={short_model(model)} | attempt {attempt_state(plan, task)['count'] + 1}/{config['max_attempts']} | "
               f"limit {time_limit(config, plan, task)}s | session={mode_note} ===", flush=True)
-        print(f"⏱️  ETA task ~{format_duration(eta_ctx['task_est_sec'])} -> {eta_ctx['task_eta_clock']} | "
-              f"plan {eta_ctx['tasks_left']} left (~{format_duration(eta_ctx['plan_rem_sec'])}, "
-              f"pace {eta_ctx['pace']:.2f}x [{eta_ctx['source']}]) -> {eta_ctx['plan_eta_clock']}", flush=True)
+        print(f"⏱️  ETA: {eta_ctx['tasks_left']} left (~{format_duration(eta_ctx['rem_sec'])}, "
+              f"pace {eta_ctx['pace']:.2f}x [{eta_ctx['source']}]) -> {eta_ctx['eta_clock']}", flush=True)
         idea = pick_idea(config, model, plan, task, run)
         full_packet = plan.packet(task) + idea
         packet = (plan.packet(task, continued=True) + idea) if existing else full_packet
@@ -1852,17 +1836,14 @@ def work_task(config, model, plan, task, shared_rows=None):
         note = " (after timeout; check succeeded)" if passed and run.get("timeout") else ""
         icon = "✅" if passed else "❌"
         print(f"{icon} [{'PASS' if passed else 'FAIL'} {task}{note}]", flush=True)
-        elapsed_task = time.time() - run["start"]
         next_open = next((t for t, m in plan.rows if m == " "), None)
         if passed:
             after_eta = build_eta_snapshot(config, plan, model, current_task=next_open, elapsed_sec=0.0,
                                            shared_rows=shared_rows, state="running" if next_open else "done")
-            delta = elapsed_task - eta_ctx["task_est_sec"]
-            record_eta(plan, "task_pass", after_eta, f"{task} took {format_duration(elapsed_task)} ({delta:+.0f}s vs est)")
+            record_eta(plan, "task_pass", after_eta)
             if next_open:
-                print(f"⏱️  ETA updated: {after_eta['tasks_left']} left (~{format_duration(after_eta['plan_rem_sec'])}, "
-                      f"pace {after_eta['pace']:.2f}x [{after_eta['source']}]) -> {after_eta['plan_eta_clock']} "
-                      f"({task} {format_duration(elapsed_task)}, {delta:+.0f}s vs est)", flush=True)
+                print(f"⏱️  ETA updated: {after_eta['tasks_left']} left (~{format_duration(after_eta['rem_sec'])}, "
+                      f"pace {after_eta['pace']:.2f}x [{after_eta['source']}]) -> {after_eta['eta_clock']}", flush=True)
             return run["id"]
         if text.startswith("REWIND:"):
             target = text.split(":", 1)[1]
@@ -1870,14 +1851,14 @@ def work_task(config, model, plan, task, shared_rows=None):
                                            shared_rows=shared_rows, state="running")
             record_eta(plan, "rewind", after_eta, f"{task} -> {target}")
             print(f"⏱️  ETA updated (rewind to {target}): {after_eta['tasks_left']} left "
-                  f"(~{format_duration(after_eta['plan_rem_sec'])}, pace {after_eta['pace']:.2f}x) -> "
-                  f"{after_eta['plan_eta_clock']}", flush=True)
+                  f"(~{format_duration(after_eta['rem_sec'])}, pace {after_eta['pace']:.2f}x) -> "
+                  f"{after_eta['eta_clock']}", flush=True)
             return run["id"]
         retry_eta = build_eta_snapshot(config, plan, model, current_task=task, elapsed_sec=0.0,
                                        shared_rows=shared_rows, state="retrying")
         record_eta(plan, "task_fail", retry_eta, f"attempt {attempt_state(plan, task)['count']} failed; retrying")
-        print(f"⏱️  ETA updated (retry): plan {retry_eta['tasks_left']} left "
-              f"(~{format_duration(retry_eta['plan_rem_sec'])}) -> {retry_eta['plan_eta_clock']}", flush=True)
+        print(f"⏱️  ETA updated (retry): {retry_eta['tasks_left']} left "
+              f"(~{format_duration(retry_eta['rem_sec'])}) -> {retry_eta['eta_clock']}", flush=True)
         summary_lines = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("##")][-3:]
         for line in summary_lines:
             print(f"  why: {line}", flush=True)
@@ -1900,8 +1881,8 @@ def cmd_work(config, args):
                                      shared_rows=shared_rows, state="running")
     record_eta(plan, "start", initial_eta)
     print(f"📅 ETA: {initial_eta['tasks_left']}/{initial_eta['tasks_total']} tasks left "
-          f"(~{format_duration(initial_eta['plan_rem_sec'])}, pace {initial_eta['pace']:.2f}x [{initial_eta['source']}]) "
-          f"-> finish ~{initial_eta['plan_eta_clock']}", flush=True)
+          f"(~{format_duration(initial_eta['rem_sec'])}, pace {initial_eta['pace']:.2f}x [{initial_eta['source']}]) "
+          f"-> finish ~{initial_eta['eta_clock']}", flush=True)
     finished = set()
     try:
         while task:
@@ -1928,8 +1909,8 @@ def cmd_work(config, args):
     if not upcoming:
         done_eta = build_eta_snapshot(config, plan, model, current_task=None, elapsed_sec=0.0,
                                       shared_rows=shared_rows, state="done", now=final_now)
-        record_eta(plan, "done", done_eta, f"planned {initial_eta['plan_eta_clock']}")
-        print(f"🏁 ALL DONE at {format_clock(final_now, final_now)} (initial ETA {initial_eta['plan_eta_clock']})", flush=True)
+        record_eta(plan, "done", done_eta, f"planned {initial_eta['eta_clock']}")
+        print(f"🏁 ALL DONE at {format_clock(final_now, final_now)} (initial ETA {initial_eta['eta_clock']})", flush=True)
     else:
         paused_eta = build_eta_snapshot(config, plan, model, current_task=upcoming, elapsed_sec=0.0,
                                         shared_rows=shared_rows, state="paused", now=final_now)
