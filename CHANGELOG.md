@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- **อุดช่องโหว่เชิงระบบจากงานรันจริง 12 จุด (Runtime + Plan Validator + Skills/Agents):**
+  - **Fail-fast multi-line `Check:` / `Preflight:`:** รันทีละคำสั่งทั้งบน Windows PowerShell (AST statement runner) และ POSIX `sh -e` บรรทัดแรกพังตกทันที ไม่โดนบรรทัดท้าย `echo OK` กลบ
+  - **ดักไฟล์เก่าค้างดิสก์ (`stale_output` + SHA-1 snapshot):** `guard.snapshot()` เก็บ SHA-1 ของไฟล์ `<= 1 MB` และ `settle()` ปฏิเสธผลตรวจถ้าไฟล์ผลงานใน `May change:` ไม่ได้ถูกเขียนหรืออัปเดตจริงในรอบนั้น
+  - **กักไฟล์แปลกปลอมอัตโนมัติ (`quarantine_files`):** ย้ายไฟล์ใหม่นอก `May change:` เข้า `.local_llm/quarantine/<task>-<run>-a<attempt>/` ก่อนรัน `Check:` (และตอน rollback ของ `refine_once`) โดยไม่ต้องเปิดสิทธิ์ลบไฟล์ให้ `local-worker`
+  - **ซ่อมกลไก `on_fail_rewind` และ Separation of Duties:** รีเซ็ตทุก task ในช่วง `rewind_to..task` กลับเป็น `[ ]`, สำหรับ `Kind: check` จะ rewind ทันทีเมื่อ QC ไม่ผ่านโดยไม่เผารอบ retry เปล่า, `CHECKPOINT` หยุดเฉพาะตอนเดินหน้าข้าม phase, และ `check_plan.py` บล็อกไม่ให้ task `check` ที่ตั้ง `on_fail_rewind` มีสิทธิ์แก้ไฟล์ผลงานของ task ก่อนหน้า
+  - **เพิ่มด่านตรวจ `check_plan.py`:** ตรวจลำดับหัวข้อใน `steps/P*.md`, ตรวจ syntax ของ helper ใน `tools/`/`checks/` และดัก `TODO`/`NotImplementedError` ในงาน `Style: script`, เตือนคำสั่งตรวจตื้น (`Test-Path`/ขนาดไฟล์อย่างเดียว), เตือนไฟล์สื่อ (MP4/MOV/WAV ฯลฯ) ที่ไม่ probe container/duration, และเตือนไฟล์ระดับ root
+  - **ยกระดับกฎ `llm-manager`, `llm-worker` และ `local-worker`:** บังคับ `tools/plan_constants.py` ร่วมกันทั้งแผน, สคริปต์สร้างซีนแบบ idempotent, แยกข้อความแสดงผลออกจากคำสั่งฟอนต์/prompt, ตรวจภาษาแปลกปลอม (Hangul/CJK token leak), ตรวจความยาวคลิปเทียบช่วงเวลาบนไทม์ไลน์จริง, และป้องกันการหมุนกล้องหลอก `mean_frame_diff`
+- **รวมชุดอัปเกรด `qwen4-cyber`:** เพดาน context ใหม่ (`4000`/`8000`/`16000`), ข้อสอบ `cause_effect` + `why` + `diagnosis:`, สถานะ `[?]` `BREAKDOWN`, `session: fresh` / `session: continue <key>`, live emoji `work` logs, และ Risk-Based Polish + `Double Check`
+
 ## 0.2.0
 
 - เปลี่ยนชื่อสกิล: `plan-for-local` → `llm-manager`, `run-local-plan` → `llm-worker` ตัวติดตั้งย้ายค่าเดิมให้

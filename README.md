@@ -6,7 +6,7 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 
 > *English: A flagship model plans, your local LLM executes, and a script verifies every task. OpenCode 2 only. To install, open this folder in OpenCode and say: "Install this repo by following AGENT_INSTALL.md".*
 
-> ⚠️ **Experimental 0.2.0** ทดสอบบน Windows กับ sample project เท่านั้น local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
+> ⚠️ **Experimental 0.3.0** ทดสอบบน Windows กับงานจริงและ sample project แล้ว local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
 
 ## 💡 Why
 
@@ -27,8 +27,8 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 | **การวางแผนและตรวจความเข้าใจ** | สั่งแล้วลงมือเลย ไม่มีด่านทดสอบว่าเข้าใจโจทย์จริง | Flagship แตก task + สอบ `exam` (`cause_effect` + `why`) + `seal` ด้วย hash ก่อนเริ่ม |
 | **เกณฑ์คำว่า "เสร็จ"** | เชื่อคำรายงานของโมเดลเอง | Script รัน check command และอัปเดต `STATE.md` เอง |
 | **การคุมบริบท (Context)** | Context โตไปเรื่อยๆ เสี่ยงหลุดโฟกัส | ส่งเฉพาะ task packet เลือกได้ทั้ง `session: fresh` และ `session: continue <key>` พร้อม auto-reset เมื่อเกินงบ |
-| **ความปลอดภัย** | อาศัยคำสั่งใน prompt เป็นหลัก | จำกัดสิทธิ์ใน agent file, ห้าม `sleep`/`Start-Sleep`, และตรวจ `forbidden_change` |
-| **เมื่อพลาดหรือเหตุผลบิดเบือน** | มักวนแก้ลูปเดิมหรือให้คนเข้ามาแก้ขัด | Playbook → Fallback → `[?]` `BREAKDOWN` (แตกงานย่อย) → `BLOCKED` |
+| **ความปลอดภัย** | อาศัยคำสั่งใน prompt เป็นหลัก | จำกัดสิทธิ์ใน agent file, ห้าม `sleep`/`Start-Sleep`, กักไฟล์นอก `May change` เข้า `.local_llm/quarantine/`, ดัก `stale_output` และตรวจ `forbidden_change` |
+| **เมื่อพลาดหรือเหตุผลบิดเบือน** | มักวนแก้ลูปเดิมหรือให้คนเข้ามาแก้ขัด | Playbook → Fallback → `on_fail_rewind` (ย้อนซ่อมต้นเหตุทั้งช่วง) → `[?]` `BREAKDOWN` → `BLOCKED` |
 | **ความโปร่งใสระหว่างรัน** | เห็นแค่ตอนจบหรือข้อความยาวเหยียด | Live polling แสดงชื่อโมเดล, step ปัจจุบัน, ลดบรรทัดซ้ำ และเส้นคั่นอ่านง่าย |
 | **ต้นทุนและความเร็ว** | ใช้โมเดลใหญ่ทำงานซ้ำๆ เปลือง token/cost | Flagship วางแผนครั้งเดียว แล้วให้ local LLM รันงานจริงด้วย cost ต่ำ |
 
@@ -198,6 +198,7 @@ python -X utf8 local_llm.py doctor
 |---|---|---|
 | `max_attempts` | 3 | attempts ต่อ task |
 | `max_repairs` | 2 | จำนวนครั้งที่ repair plan ได้ต่อ task |
+| `max_rewinds` | 1 | จำนวนครั้งสูงสุดที่ task `check` ย้อนกลับ (`on_fail_rewind`) ไปซ่อมต้นเหตุอัตโนมัติ |
 | `time_limit.factor` | 4 | timeout = estimate × ค่านี้ |
 | `time_limit.min_sec` | 120 | timeout ขั้นต่ำ (วินาที) |
 | `exam.stress_repeat` | 3 | จำนวน rounds ของ stress test |

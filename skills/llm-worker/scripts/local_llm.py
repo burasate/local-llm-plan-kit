@@ -23,6 +23,7 @@ Standard library only. Settings are in ../config.json.
 Exit code: 0 = ok, 1 = failed, 2 = wrong usage or setup, 3 = plan is blocked.
 """
 import argparse
+import base64
 import threading
 import fnmatch
 import hashlib
@@ -210,6 +211,30 @@ class Plan:
         row = f"| {datetime.now():%Y-%m-%d %H:%M} | {task} | {result} | {note} |"
         write_atomic(self.state_path, (text.rstrip("\n") + "\n" + row + "\n").replace("\n", newline))
         self.reload()
+
+    def rewind_range(self, rewind_to, src_task, note):
+        """Reset every task in rewind_to..src_task back to [ ], move NEXT TASK, and log one row."""
+        lo, hi = check_plan.order(rewind_to), check_plan.order(src_task)
+        targets = [name for name, _ in self.rows if lo <= check_plan.order(name) <= hi]
+        if rewind_to not in targets or src_task not in targets:
+            raise SetupError(f"invalid rewind range {rewind_to}..{src_task}")
+        raw = self.state_path.read_bytes().decode("utf-8")
+        newline = "\r\n" if "\r\n" in raw else "\n"
+        text = raw.replace("\r\n", "\n")
+        for name in targets:
+            text, count = re.subn(rf"^(\|\s*\[)[ x~?!](\]\s*\|\s*{re.escape(name)}\s*\|)",
+                                  rf"\g<1> \g<2>", text, count=1, flags=re.M)
+            if count != 1:
+                raise SetupError(f"no row for {name} in STATE.md")
+        marks = check_plan.ROW.findall(text)
+        upcoming = next((name for state, name in marks if state in " ?!"), "DONE")
+        text = re.sub(r"^(\*\*(?:TASK ถัดไป|NEXT TASK):\*\*)[^\n]*",
+                      rf"\g<1> {upcoming}", text, count=1, flags=re.M)
+        note = " ".join(note.split()).replace("|", "/")[:160]
+        row = f"| {datetime.now():%Y-%m-%d %H:%M} | {src_task}->{rewind_to} | ย้อนกลับไปซ่อม | {note} |"
+        write_atomic(self.state_path, (text.rstrip("\n") + "\n" + row + "\n").replace("\n", newline))
+        self.reload()
+        return targets
 
 
 def clean(text):
@@ -681,7 +706,7 @@ def matches(expected, output):
     if not lines:
         return False
     if expected.startswith("re:"):
-        return re.search(expected[3:], output, re.M) is not None
+        return re.search(expected[3:], output.replace("\r\n", "\n"), re.M) is not None
     span = check_plan.RANGE.fullmatch(expected)
     if span:
         try:
@@ -691,18 +716,32 @@ def matches(expected, output):
     return " ".join(expected.split()) in lines
 
 
+def shell_command(command):
+    """Run multi-line check/preflight commands fail-fast on both Windows PowerShell and POSIX sh."""
+    if os.name != "nt":
+        return ["sh", "-e", "-c", command]
+    b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+    ps = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; "
+        "$env:PYTHONUTF8='1'; "
+        f"$raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')); "
+        "$err=$null; $ast=[Management.Automation.Language.Parser]::ParseInput($raw,[ref]$null,[ref]$err); "
+        "if($err){Write-Error $err[0].ToString(); exit 1}; "
+        "foreach($s in $ast.EndBlock.Statements){ "
+        "$Error.Clear(); $global:LASTEXITCODE=$null; . ([scriptblock]::Create($s.Extent.Text)); "
+        "if($null -ne $global:LASTEXITCODE){ if($global:LASTEXITCODE -ne 0){ exit $global:LASTEXITCODE } } "
+        "elseif(-not $? -or $Error.Count -gt 0){ exit 1 } }"
+    )
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps]
+
+
 def run_check(config, plan, task, cwd=None):
     """Run the task's own check command and describe the outcome."""
     command, expected = check_plan.check_spec(plan.tasks[task])
     if not command or not expected:
         raise SetupError(f"{task}: no readable check command and expected value")
-    if os.name == "nt":
-        prefix = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONUTF8='1'\n"
-        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", prefix + command]
-    else:
-        cmd = ["sh", "-c", command]
     start = time.time()
-    code, out, err = run_process(cmd, cwd or plan.project(), config["timeout_sec"]["check"])
+    code, out, err = run_process(shell_command(command), cwd or plan.project(), config["timeout_sec"]["check"])
     passed = code == 0 and matches(expected, out)
     status = "timeout" if code is None else f"exit {code}"
     output = f"stdout:\n{out.strip()[-TAIL:]}\nstderr:\n{err.strip()[-TAIL:]}"
@@ -738,9 +777,46 @@ def take_snapshot(config, plan, task, root=None):
 
 def file_changes(config, plan, task, before, root=None):
     if before is None:
-        return [], []
-    return guard.compare(before, take_snapshot(config, plan, task, root),
-                         check_plan.task_info(plan.tasks[task])["allow"])
+        return [], [], None
+    after = take_snapshot(config, plan, task, root)
+    changed, extra = guard.compare(before, after, check_plan.task_info(plan.tasks[task])["allow"])
+    return changed, extra, after
+
+
+def deliverable_updates(before, after, patterns):
+    """Return declared non-helper deliverable paths created or modified since `before`."""
+    if before is None or after is None or not patterns:
+        return []
+    return sorted(path for path, info in after.items()
+                  if before.get(path) != info and guard.allowed(path, patterns))
+
+
+def quarantine_files(plan, tag, rel_paths, root=None):
+    """Move unapproved new files out of the workspace into .local_llm/quarantine/<tag>/ safely."""
+    if not rel_paths:
+        return None
+    base = (root or plan.project()).resolve()
+    dest_root = plan.meta / "quarantine" / tag
+    moved = []
+    for rel in rel_paths:
+        src = (base / rel).resolve()
+        if not src.is_relative_to(base) or not src.is_file():
+            continue
+        dest = dest_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(src), str(dest))
+        except OSError:
+            continue
+        moved.append(rel)
+        parent = src.parent
+        while parent != base and parent.is_relative_to(base):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    return dest_root if moved else None
 
 
 # ---------- attempts ----------
@@ -793,12 +869,18 @@ def log_attempt(config, plan, task, run, number, stage, result, check, **more):
     ledger.append(config, plan.meta, entry)
 
 
+def matching_fixes(plan, task, output):
+    book = load_json(plan.folder / "playbook.json", {})
+    entry = book.get("tasks", {}).get(task, {})
+    return [fix for fix in [*entry.get("fixes", []), *book.get("common", [])]
+            if re.search(fix["when"], output, re.I | re.M)][:2]
+
+
 def guidance(config, plan, task, output, count, repeated):
     """Choose the help for the next attempt. Return (stage, text)."""
     book = load_json(plan.folder / "playbook.json", {})
     entry = book.get("tasks", {}).get(task, {})
-    fixes = [fix for fix in [*entry.get("fixes", []), *book.get("common", [])]
-             if re.search(fix["when"], output, re.I | re.M)][:2]
+    fixes = matching_fixes(plan, task, output)
     last = count + 1 >= config["max_attempts"]
     if entry.get("fallback") and (repeated or last):
         return "fallback", ("Stop the first method. This replaces the numbered steps above, the allowed files and the check "
@@ -820,13 +902,7 @@ def preflight(config, plan, task):
     if not found:
         return
     command = found.group(1).strip()
-    if os.name == "nt":
-        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-               "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONUTF8='1'\n"
-               + command + "\nif (-not $?) { exit 1 }"]
-    else:
-        cmd = ["sh", "-c", command]
-    code, out, err = run_process(cmd, plan.project(), config["timeout_sec"]["check"])
+    code, out, err = run_process(shell_command(command), plan.project(), config["timeout_sec"]["check"])
     if code == 0:
         return
     report = f"{command}\nexit {code}\n{out.strip()[-TAIL:]}\n{err.strip()[-TAIL:]}"
@@ -842,7 +918,16 @@ def settle(config, plan, task, run):
     """Judge one attempt, log it, and record progress. Return (passed, text for the model)."""
     tries = attempt_state(plan, task)
     number = tries["count"] + 1
-    changed, extra = file_changes(config, plan, task, run["before"])
+    info = check_plan.task_info(plan.tasks[task])
+    kind = info["kind"]
+    changed, extra, after = file_changes(config, plan, task, run["before"])
+    if extra:
+        qdir = quarantine_files(plan, f"{task}-{run['id']}-a{number}", extra)
+        if after is not None:
+            for rel in extra:
+                after.pop(rel, None)
+        where = f" -> .local_llm/quarantine/{qdir.name}" if qdir else ""
+        print(f"WARN {task}: quarantined unapproved new files{where}: {', '.join(extra[:10])}", flush=True)
     if changed:
         text = "changed or deleted files that this task may not touch:\n" + "\n".join(changed[:20])
         check = {"passed": False, "output": text, "report": text, "error_type": "forbidden_change"}
@@ -851,9 +936,14 @@ def settle(config, plan, task, run):
         if run.get("timeout") and not check["passed"]:
             check["error_type"] = "timeout"
             check["report"] += "\nThe attempt ran out of time. Do not think for long. Do the steps directly."
-    if extra:
-        print(f"WARN {task}: new files outside the allowed list: {', '.join(extra[:10])}")
-    kind = check_plan.task_info(plan.tasks[task])["kind"]
+        elif check["passed"] and kind != "setup" and after is not None:
+            deliverables = check_plan.deliverable_patterns(info)
+            if deliverables and not deliverable_updates(run["before"], after, deliverables):
+                msg = ("no deliverable in May change was created or updated during this task "
+                       f"(stale pre-existing output is not accepted): {', '.join(deliverables)}")
+                check = {"passed": False, "sec": check["sec"], "output": msg,
+                         "error_type": "stale_output", "error_id": error_id(msg),
+                         "report": f"{check['report']}\n{msg}"}
     skey = session_key(plan, task)
     if check["passed"]:
         log_attempt(config, plan, task, run, number, tries["stage"], "pass", check)
@@ -872,23 +962,32 @@ def settle(config, plan, task, run):
         return True, check["report"]
     # Failed/timed-out attempts never keep the session, so retries start clean.
     drop_session(plan, skey)
+    rewind_to = info.get("rewind") if not changed else None
+    rpath = plan.meta / "rewinds.json"
+    rewinds = load_json(rpath, {}) if rewind_to else {}
+    can_rewind = bool(rewind_to) and rewinds.get(task, 0) < config.get("max_rewinds", 1)
+    immediate_qc_rewind = (
+        can_rewind
+        and kind == "check"
+        and check.get("error_type") not in ("SyntaxError", "IndentationError")
+        and not matching_fixes(plan, task, check["output"] + "\n" + run["said"])
+    )
     blocked = bool(changed) or number >= config["max_attempts"]
+    if can_rewind and (immediate_qc_rewind or (blocked and not changed)):
+        log_attempt(config, plan, task, run, number, tries["stage"], "rewind", check)
+        save_json(rpath, {**rewinds, task: rewinds.get(task, 0) + 1})
+        guide = (f"## Rewound from {task}\n{check['report']}\n\n"
+                 f"Fix the root cause in {rewind_to} (and downstream tasks) so {task} can pass on re-check.\n")
+        targets = plan.rewind_range(rewind_to, task, f"จาก {task}: ดูผลตรวจ")
+        for name in targets:
+            set_attempt_state(plan, name, None)
+            drop_session(plan, session_key(plan, name))
+        set_attempt_state(plan, rewind_to, {"count": 0, "error_id": "", "stage": "rewind", "guide": guide})
+        print(f"↩️ REWIND {task} -> {rewind_to} (reset {', '.join(targets)})", flush=True)
+        return False, f"REWIND:{rewind_to}"
     result = "violation" if changed else "blocked" if blocked else "fail"
     log_attempt(config, plan, task, run, number, tries["stage"], result, check)
     if blocked:
-        rewind_to = check_plan.task_info(plan.tasks[task]).get("rewind") if not changed else None
-        if rewind_to:
-            rpath = plan.meta / "rewinds.json"
-            rewinds = load_json(rpath, {})
-            if rewinds.get(task, 0) < 1:
-                save_json(rpath, {**rewinds, task: rewinds.get(task, 0) + 1})
-                set_attempt_state(plan, task, None)
-                drop_session(plan, session_key(plan, rewind_to))
-                guide = f"## Rewound from {task}\n{check['report']}\n\nFix the root cause so {task} can pass on re-check.\n"
-                set_attempt_state(plan, rewind_to, {"count": 0, "error_id": "", "stage": "rewind", "guide": guide})
-                plan.record(rewind_to, " ", "ย้อนกลับไปซ่อม", f"จาก {task}: ดูผลตรวจ")
-                print(f"↩️ REWIND {task} -> {rewind_to} (auto-repairing root cause)", flush=True)
-                return False, f"REWIND:{rewind_to}"
         set_attempt_state(plan, task, {**tries, "count": number, "violation": bool(changed)})
         rows = [row for row in ledger.read(plan.meta) if row["run"] == run["id"]]
         history = "\n".join(f"- attempt {row['attempt']} ({row['stage']}): {row['result']} "
@@ -1104,7 +1203,10 @@ def cmd_diet(config, args):
 
 def cmd_seal(config, args):
     plan = Plan(args.plan)
-    rows, errors, warns = check_plan.check(plan.folder)
+    project = Path(args.project).resolve() if args.project else plan.project().resolve()
+    if not project.is_dir():
+        raise SetupError(f"project folder not found: {project}")
+    rows, errors, warns = check_plan.check(plan.folder, project)
     for item in errors:
         print("ERROR", item)
     for item in warns:
@@ -1117,9 +1219,6 @@ def cmd_seal(config, args):
     if not tested and not args.untested:
         print("FAIL no passing 'stress --final' for this version of the plan (or use --untested)")
         return 1
-    project = Path(args.project).resolve() if args.project else plan.project().resolve()
-    if not project.is_dir():
-        raise SetupError(f"project folder not found: {project}")
     save_json(plan.meta / "plan.lock.json",
               {"digest": digest, "project": str(project), "tested": tested,
                "model": stress.get("model") if tested else None,
@@ -1190,6 +1289,10 @@ def cmd_done(config, args):
     if passed:
         path.unlink(missing_ok=True)
         return 0
+    if text.startswith("REWIND:"):
+        path.unlink(missing_ok=True)
+        print(f"Rewound to {text.split(':', 1)[1]}. Run: next")
+        return 0
     # The clock of the next attempt starts now. The file snapshot stays from the first one.
     save_json(path, {**run, "start": time.time(), "in": 0, "out": 0, "model_sec": 0.0, "work_sec": 0.0, "timing_ok": True})
     print(text)
@@ -1245,15 +1348,24 @@ def refine_once(config, model, plan, task, packet, run):
     if not text or run["before"] is None or not run_check(config, plan, task)["passed"]:
         return
     root, allow = plan.project(), check_plan.task_info(plan.tasks[task])["allow"]
-    paths = [root / name for name in take_snapshot(config, plan, task) if guard.allowed(name, allow)]
+    before_snap = take_snapshot(config, plan, task)
+    paths = [root / name for name in before_snap if guard.allowed(name, allow)]
     if sum(path.stat().st_size for path in paths) > REFINE_BACKUP:
         print(f"WARN {task}: result is too large to back up, so it was not refined")
         return
     backup = {path: path.read_bytes() for path in paths}
     ask_worker(config, model, plan, task, f"{packet}\n## Already done\nThe task is finished and its check "
                f"passes. Do not start again. Improve the result once:\n{text}\n", run)
+    after_snap = take_snapshot(config, plan, task) or {}
+    _, extra_refine = guard.compare(before_snap, after_snap, allow)
+    if extra_refine:
+        quarantine_files(plan, f"{task}-{run['id']}-refine", extra_refine)
     if not run_check(config, plan, task)["passed"]:
+        new_allowed = [name for name in after_snap if name not in before_snap and guard.allowed(name, allow)]
+        if new_allowed:
+            quarantine_files(plan, f"{task}-{run['id']}-refine-rollback", new_allowed)
         for path, data in backup.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         print(f"{task}: the refinement broke the check, so the first result was restored")
 
@@ -1310,7 +1422,7 @@ def cmd_work(config, args):
         following = plan.next_task()
         if not args.all:
             break
-        if checkpoint and following and following.split(".")[0] != task.split(".")[0]:
+        if checkpoint and following and check_plan.order(following)[0] > check_plan.order(task)[0]:
             print(f"CHECKPOINT: {task.split('.')[0]} is finished. Review it before {following}")
             break
         task = following
@@ -1427,7 +1539,11 @@ def bench_run(config, model, plan, task, body, source, overlay, verify, name, be
         add_reply(run, reply)
         if reply["error"] and not reply["out"] and not reply["timeout"]:
             raise SetupError(f"the model did not answer: {reply['error']}")
-        changed, extra = file_changes(config, plan, task, before, root)
+        changed, extra, _ = file_changes(config, plan, task, before, root)
+        for rel in extra:
+            stray = (root / rel).resolve()
+            if stray.is_relative_to(root) and stray.is_file():
+                stray.unlink(missing_ok=True)
         check = run_check(config, plan, task, root)
         sec = time.time() - run["start"]
         reason = "" if check["passed"] else check["output"][-300:]

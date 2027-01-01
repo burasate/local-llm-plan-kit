@@ -51,19 +51,19 @@ Double Check (after the small model claims the first pass succeeded):
 - If a fix is still needed: polish **one final time**, then re-run `Check:` to close the task.
 
 <!--
-The script runs the "Check" command from the project root (PowerShell on Windows, sh elsewhere).
-It passes when exit code is 0 and "Expected" matches one of:
+The script runs the "Check" command from the project root (PowerShell on Windows, sh elsewhere), fail-fast per statement.
+It passes when exit code is 0, declared non-helper deliverables in "May change" were freshly written/updated in this run, and "Expected" matches one of:
   `30721 517`     one line equals this exact string
   `500..520`      the last line is a number in this range
   `re:^OK \d+$`   matches this regular expression
 
-Bad example:  "Process the file appropriately and verify it is correct"
-Good example: "Run tools/01_index.py 104" Expected `30721 517`
+Bad example:  "Test-Path out/clip.mp4" or trusting a model-written {"status": "PASS"} JSON
+Good example: "python -X utf8 tools/verify_clip.py out/clip.mp4 --min-sec 8.0" Expected `OK`
 
 The model never sees Kind, Style, Estimate, session, or the Preflight block; the script uses them.
-May change: `*` matches nested paths, e.g. `out/*` includes out/a/b.txt.
+May change: `*` matches nested paths, e.g. `out/*` includes out/a/b.txt. Unapproved extra files are quarantined before Check runs.
 
 Long-running jobs: include both the background start command and a wait command that finishes within 2 minutes.
-Code:              specify function name, parameters, return value, and the structure of error-prone parts.
-Check tasks:       Kind: check must produce a proof artifact (image/report), self-review PASS/FAIL against the validator, and polish up to 2 rounds.
+Code / Helpers:    import shared constants from tools/plan_constants.py and keep scene/node creation idempotent.
+Check tasks:       Kind: check must write its own proof/report file (never put upstream deliverables in May change when using on_fail_rewind).
 -->

@@ -88,12 +88,9 @@ def task_info(section):
 
 
 def deliverable_patterns(info):
-    """Output patterns a task must produce (excludes prebuilt tools/ and checks/ helpers unless writing code)."""
+    """Non-helper output patterns declared in May change (excludes tools/ and checks/)."""
     raw = [p.replace("\\", "/").strip("/") for p in info["allow"] if p.strip()]
-    out = [p for p in raw if not p.casefold().startswith(("tools/", "checks/"))]
-    if not out and info["kind"] == "code" and info["style"] != "script":
-        return raw
-    return out
+    return [p for p in raw if not p.casefold().startswith(("tools/", "checks/"))]
 
 
 def can_overwrite(check_patterns, producer_patterns):
@@ -103,7 +100,7 @@ def can_overwrite(check_patterns, producer_patterns):
         if cp.startswith(("tools/", "checks/")):
             continue
         for pp in (p.replace("\\", "/").strip("/").casefold() for p in producer_patterns if p.strip()):
-            if fnmatch.fnmatchcase(pp, cp) or (not pp.endswith("/*") and fnmatch.fnmatchcase(cp, pp)):
+            if fnmatch.fnmatchcase(pp, cp) or fnmatch.fnmatchcase(cp, pp):
                 overlaps.append(cp)
                 break
     return sorted(set(overlaps))
@@ -144,7 +141,18 @@ def load(path, errors):
         return None
 
 
-def check(folder):
+def check(folder, project=None):
+    folder = Path(folder).resolve()
+    lock_file = folder / ".local_llm" / "plan.lock.json"
+    locked_proj = None
+    if project is None and lock_file.is_file():
+        try:
+            locked_proj = json.loads(lock_file.read_text(encoding="utf-8-sig")).get("project")
+        except (OSError, ValueError):
+            locked_proj = None
+    project_root = Path(project or locked_proj or folder).resolve()
+    has_project_tools = project is not None or (project_root / "tools").is_dir() or (project_root / "checks").is_dir()
+
     errors, warns = [], []
     steps = sorted((folder / "steps").glob("P*.md"))
     paths = [folder / "STATE.md", folder / "CONTEXT.md", *steps]
@@ -165,19 +173,23 @@ def check(folder):
         errors.append("STATE.md: tasks are not in order")
 
     heads = []
+    infos = {}
     session_uses = {}
     phase_kinds = {}
     rewinds = []
+    parsed_scripts = {}
     for path in steps:
         body = text[path]
         found = list(HEAD.finditer(body))
         for i, match in enumerate(found):
             task = match.group(1)
+            earlier = list(heads)
             heads.append(task)
             if not task.startswith(path.stem + "."):
                 errors.append(f"{path.name}: {task} belongs in another file")
             end = found[i + 1].start() if i + 1 < len(found) else len(body)
             section = body[match.start():end]
+            clean_section = re.sub(r"<!--.*?-->", "", section, flags=re.S)
             command, expected = check_spec(section)
             if not command:
                 errors.append(f"{task}: no code block right after 'ตรวจ:' / 'Check:'")
@@ -189,6 +201,7 @@ def check(folder):
                 except re.error as exc:
                     errors.append(f"{task}: invalid expected pattern: {exc}")
             info = task_info(section)
+            infos[task] = info
             phase_kinds.setdefault(path.stem, set()).add(info["kind"])
             if info["rewind"]:
                 rewinds.append((task, info["rewind"]))
@@ -203,6 +216,34 @@ def check(folder):
                 warns.append(f"{task}: no kind (ชนิด / Kind), so the ledger cannot learn from it")
             if not info["allow"]:
                 warns.append(f"{task}: no allowed files (แก้ไขได้ / May change), so nothing is protected")
+            deliverables = deliverable_patterns(info)
+            if any("/" not in p.replace("\\", "/").strip("/") and p.strip() != "*" for p in deliverables):
+                warns.append(f"{task}: May change allows root-level file(s); prefer snake_case subfolders like out/")
+            if command and SHALLOW_CHECK.search(command) and not DEEP_CHECK.search(command):
+                warns.append(f"{task}: shallow Check only tests file existence/size without inspecting content")
+            if command and any(MEDIA_EXT.search(p) for p in deliverables) and not MEDIA_PROBE.search(command):
+                warns.append(f"{task}: media deliverable in May change without container/stream/duration probe in Check")
+            for raw_ref in dict.fromkeys(TOOL_REF.findall(clean_section)):
+                ref = raw_ref.replace("\\", "/")
+                script_path = project_root / ref
+                written_earlier = any(
+                    fnmatch.fnmatchcase(ref.casefold(), p.replace("\\", "/").casefold())
+                    for u in earlier for p in infos[u]["allow"]
+                )
+                if script_path.is_file():
+                    if ref not in parsed_scripts:
+                        try:
+                            src = script_path.read_text(encoding="utf-8-sig")
+                            ast.parse(src, filename=ref)
+                            parsed_scripts[ref] = src
+                        except (OSError, SyntaxError) as exc:
+                            parsed_scripts[ref] = None
+                            errors.append(f"{ref}: invalid Python helper: {exc}")
+                    src = parsed_scripts.get(ref)
+                    if src and info["style"] == "script" and not written_earlier and TODO_MARK.search(src):
+                        errors.append(f"{task}: style is 'script' but {ref} still contains TODO/FIXME/NotImplementedError")
+                elif info["style"] == "script" and not written_earlier and has_project_tools:
+                    errors.append(f"{task}: style is 'script' but referenced helper {ref} does not exist")
             direction = folder / "steps" / f"{task}.creative.json"
             if info["kind"] == "creative" or direction.is_file():
                 if info["kind"] != "creative":
@@ -218,6 +259,8 @@ def check(folder):
                 if not PREFLIGHT.search(section):
                     warns.append(f"{task}: '{info['style']}' task has no preflight (เช็กก่อน / Preflight) block")
 
+    if heads != sorted(heads, key=order):
+        errors.append("steps/: tasks are not in order")
     if (folder / "playbook.json").is_file():
         data = load(folder / "playbook.json", errors)
         if data is not None:
@@ -237,6 +280,14 @@ def check(folder):
             errors.append(f"{src}: on_fail_rewind target '{target}' is not in the plan")
         elif order(target) >= order(src):
             errors.append(f"{src}: on_fail_rewind target '{target}' must come before {src}")
+        elif infos.get(src, {}).get("kind") == "check":
+            for u in heads:
+                if order(target) <= order(u) < order(src) and infos.get(u, {}).get("kind") != "check":
+                    overlaps = can_overwrite(infos[src]["allow"], deliverable_patterns(infos[u]))
+                    if overlaps:
+                        errors.append(
+                            f"{src}: check task with on_fail_rewind cannot modify {u} deliverables "
+                            f"({', '.join(overlaps)}); emit a separate proof/report file instead")
     for name, items in (("STATE.md", rows), ("steps/", heads)):
         for task in duplicates(items):
             errors.append(f"{name}: {task} appears more than once")

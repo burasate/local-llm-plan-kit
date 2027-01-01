@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -105,7 +106,7 @@ class ToolTest(unittest.TestCase):
         for expected, output, want in [
             ("517", "x\n517\n", True), ("517", "5170", False), ("30721 517", "30721   517", True),
             ("500..520", "n\n517", True), ("500..520", "521", False), ("1..5", "abc", False),
-            (r"re:^OK \d+$", "a\nOK 12\n", True), ("ok", "", False)]:
+            (r"re:^OK \d+$", "a\nOK 12\n", True), (r"re:^OK \d+$", "a\r\nOK 12\r\n", True), ("ok", "", False)]:
             self.assertEqual(tool.matches(expected, output), want, (expected, output))
 
     def test_answers(self):
@@ -578,6 +579,196 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(tool.exam_gap({"answer": "right"}, "NOT_IN_PLAN"), "missing_in_plan")
         self.assertEqual(tool.exam_gap({"answer": "NOT_IN_PLAN"}, "right"), "guessed_when_missing")
         self.assertEqual(tool.exam_gap({"answer": "right"}, "left"), "wrong_logic")
+
+    def test_multiline_check_fails_fast_and_allows_stderr_on_zero_exit(self):
+        fail_step = (
+            "# P0\n\n## P0.1 check\n\nตรวจ:\n```text\n"
+            "python -c \"import sys; sys.exit(2)\"\n"
+            "python -c \"print('ok')\"\n```\n\nต้องได้: `ok`\n\nถ้าไม่ผ่าน:\n1. stop\n"
+        )
+        self.write("steps/P0.md", fail_step)
+        plan = tool.Plan(self.root)
+        res_fail = tool.run_check(self.config, plan, "P0.1")
+        self.assertFalse(res_fail["passed"])
+
+        warn_step = (
+            "# P0\n\n## P0.1 check\n\nตรวจ:\n```text\n"
+            "python -c \"import sys; sys.stderr.write('benign warning\\\\n')\"\n"
+            "python -c \"print('ok')\"\n```\n\nต้องได้: `ok`\n\nถ้าไม่ผ่าน:\n1. stop\n"
+        )
+        self.write("steps/P0.md", warn_step)
+        plan = tool.Plan(self.root)
+        res_ok = tool.run_check(self.config, plan, "P0.1")
+        self.assertTrue(res_ok["passed"], res_ok["report"])
+
+    def test_stale_output_rejected_and_same_size_rewrite_detected(self):
+        step = (
+            "# P0\n\n## P0.1 write result\n\nKind: code\nStyle: steps\nMay change: `out/result.txt`\n\n"
+            "ตรวจ:\n```text\npython -c \"print(open('out/result.txt').read().strip())\"\n```\n\n"
+            "ต้องได้: `re:^o[kx]$`\n\nถ้าไม่ผ่าน:\n1. rewrite out/result.txt\n"
+        )
+        self.write("steps/P0.md", step)
+        (self.root / "out").mkdir()
+        target = self.root / "out" / "result.txt"
+        target.write_bytes(b"ox")
+        orig_stat = target.stat()
+        self.run_command(tool.cmd_seal)
+
+        calls = []
+
+        def model(config, name, role, message, cwd, attachment=None, **_):
+            calls.append(len(calls) + 1)
+            if len(calls) == 2:
+                # Overwrite with identical byte size and identical mtime_ns; SHA-1 must detect the update.
+                target.write_bytes(b"ok")
+                os.utime(target, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            return {"text": "done", "in": 10, "out": 5, "sec": 0.1, "work_sec": 0.1,
+                    "error": "", "timeout": False, "session": "s1"}
+
+        with mock.patch.object(tool, "call_model", model):
+            code, _ = self.run_command(tool.cmd_work, task="P0.1")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 2)
+        rows = ledger.read(self.root / ".local_llm")
+        self.assertEqual([r["error_type"] for r in rows], ["stale_output", ""])
+
+    def test_unapproved_extra_files_are_quarantined_before_check(self):
+        step = (
+            "# P0\n\n## P0.1 clean output\n\nKind: code\nStyle: steps\nMay change: `out/clean.txt`\n\n"
+            "ตรวจ:\n```text\n"
+            "python -c \"import pathlib; assert not pathlib.Path('stray.tmp').exists(); print(open('out/clean.txt').read().strip())\"\n"
+            "```\n\nต้องได้: `ok`\n\nถ้าไม่ผ่าน:\n1. stop\n"
+        )
+        self.write("steps/P0.md", step)
+        self.run_command(tool.cmd_seal)
+
+        def model(config, name, role, message, cwd, attachment=None, **_):
+            (self.root / "out").mkdir(exist_ok=True)
+            self.write("out/clean.txt", "ok\n")
+            self.write("stray.tmp", "unapproved root clutter\n")
+            return {"text": "done", "in": 10, "out": 5, "sec": 0.1, "work_sec": 0.1,
+                    "error": "", "timeout": False, "session": "s1"}
+
+        with mock.patch.object(tool, "call_model", model):
+            code, out = self.run_command(tool.cmd_work, task="P0.1")
+        self.assertEqual(code, 0)
+        self.assertIn("quarantined unapproved new files", out)
+        self.assertFalse((self.root / "stray.tmp").exists())
+        quarantined = list((self.root / ".local_llm" / "quarantine").rglob("stray.tmp"))
+        self.assertEqual(len(quarantined), 1)
+
+    def test_check_task_immediate_range_rewind_and_checkpoint_direction(self):
+        state = STATE.replace(
+            "| [ ] | P0.1 | a | b |\n| [ ] | P1.1 | a | b |",
+            "| [x] | P0.1 | a | b |\n| [x] | P0.2 | a | b |\n| [ ] | P1.1 | qc | report |",
+        ).replace("**TASK ถัดไป:** P0.1", "**TASK ถัดไป:** P1.1")
+        p0 = (
+            "# P0\n\n## P0.1 write a\n\nKind: code\nMay change: `out/a.txt`\n\n"
+            "ตรวจ:\n```text\npython -c \"print('ok' if open('out/a.txt').read().strip() else 'bad')\"\n```\n\n"
+            "ต้องได้: `ok`\n\nถ้าไม่ผ่าน:\n1. fix\n\n"
+            "## P0.2 write b\n\nKind: transform\nMay change: `out/b.txt`\n\n"
+            "ตรวจ:\n```text\npython -c \"print('ok' if open('out/b.txt').read().strip() else 'bad')\"\n```\n\n"
+            "ต้องได้: `ok`\n\nถ้าไม่ผ่าน:\n1. fix\n"
+        )
+        p1 = (
+            "# P1\n\n## P1.1 verify all\n\nKind: check\nMay change: `out/qc.txt`\n"
+            "on_fail_rewind: P0.1\n\n"
+            "ตรวจ:\n```text\n"
+            "python -c \"a=open('out/a.txt').read().strip(); b=open('out/b.txt').read().strip(); "
+            "q=open('out/qc.txt').read().strip(); print('PASS' if (a=='good' and b=='good' and q=='checked') else 'FAIL')\"\n"
+            "```\n\nต้องได้: `PASS`\n\nถ้าไม่ผ่าน:\n1. rewind\n"
+        )
+        self.write("STATE.md", state)
+        self.write("steps/P0.md", p0)
+        self.write("steps/P1.md", p1)
+        (self.root / "out").mkdir()
+        self.write("out/a.txt", "bad\n")
+        self.write("out/b.txt", "bad\n")
+        self.run_command(tool.cmd_seal)
+
+        visited = []
+
+        def model(config, name, role, message, cwd, attachment=None, **_):
+            tid = re.search(r"^## (P\d+\.\d+)\b", attachment, re.M).group(1)
+            visited.append(tid)
+            if tid == "P0.1":
+                self.write("out/a.txt", "good\n")
+            elif tid == "P0.2":
+                self.write("out/b.txt", "good\n")
+            elif tid == "P1.1":
+                self.write("out/qc.txt", f"checked\n")
+            return {"text": "done", "in": 10, "out": 5, "sec": 0.1, "work_sec": 0.1,
+                    "error": "", "timeout": False, "session": "s1"}
+
+        with mock.patch.object(tool, "call_model", model):
+            # First --all run: P1.1 fails -> immediate rewind to P0.1 (no CHECKPOINT stop on backward phase!)
+            # -> runs P0.1 and P0.2 -> stops at forward CHECKPOINT before P1.1.
+            code1, out1 = self.run_command(tool.cmd_work, all=True)
+            self.assertEqual(code1, 0)
+            self.assertEqual(visited, ["P1.1", "P0.1", "P0.2"])
+            self.assertIn("REWIND P1.1 -> P0.1", out1)
+            self.assertIn("CHECKPOINT: P0 is finished. Review it before P1.1", out1)
+            # Second --all run: P1.1 now passes!
+            self.write("out/qc.txt", "stale\n")
+            code2, _ = self.run_command(tool.cmd_work, all=True)
+            self.assertEqual(code2, 0)
+            self.assertEqual(visited, ["P1.1", "P0.1", "P0.2", "P1.1"])
+            self.assertIsNone(tool.Plan(self.root).next_task())
+
+    def test_runner_done_handles_rewind_cleanly(self):
+        state = STATE.replace("| [ ] | P0.1 |", "| [x] | P0.1 |").replace("**TASK ถัดไป:** P0.1", "**TASK ถัดไป:** P1.1")
+        p0 = "# P0\n\n## P0.1 build\n\nKind: code\nMay change: `out/a.txt`\n\nตรวจ:\n```text\npython -c \"print('ok')\"\n```\n\nต้องได้: `ok`\n\nถ้าไม่ผ่าน:\n1. fix\n"
+        p1 = (
+            "# P1\n\n## P1.1 qc\n\nKind: check\nMay change: `out/qc.txt`\non_fail_rewind: P0.1\n\n"
+            "ตรวจ:\n```text\npython -c \"print('bad')\"\n```\n\nต้องได้: `ok`\n\nถ้าไม่ผ่าน:\n1. rewind\n"
+        )
+        self.write("STATE.md", state)
+        self.write("steps/P0.md", p0)
+        self.write("steps/P1.md", p1)
+        self.run_command(tool.cmd_seal)
+        self.run_command(tool.cmd_next)
+        (self.root / "out").mkdir()
+        self.write("out/qc.txt", "report\n")
+        code, out = self.run_command(tool.cmd_done, task="P1.1")
+        self.assertEqual(code, 0)
+        self.assertIn("Rewound to P0.1. Run: next", out)
+        self.assertFalse((self.root / ".local_llm" / "running.json").exists())
+        self.assertEqual(tool.Plan(self.root).next_task(), "P0.1")
+
+    def test_check_plan_new_loophole_validations(self):
+        (self.root / "tools").mkdir()
+        self.write("tools/todo_helper.py", "def run():\n    # TODO: finish this\n    return 1\n")
+        self.write("tools/broken_helper.py", "def broken(:\n    pass\n")
+        state = STATE.replace(
+            "| [ ] | P0.1 | a | b |\n| [ ] | P1.1 | a | b |",
+            "| [ ] | P0.1 | a | b |\n| [ ] | P0.2 | a | b |\n| [ ] | P1.1 | a | b |",
+        )
+        # Out-of-order headings in P0.md (P0.2 before P0.1), TODO in Style: script, broken syntax,
+        # shallow check, media without probe, root file, and P1.1 check overlapping P0.1 deliverable.
+        p0 = (
+            "# P0\n\n## P0.2 second first\n\nKind: code\nStyle: script\nMay change: `root.txt`, `tools/broken_helper.py`\n\n"
+            "Run `tools/broken_helper.py`\n\nตรวจ:\n```text\nTest-Path root.txt\n```\n\nต้องได้: `True`\n\nถ้าไม่ผ่าน:\n1. fix\n\n"
+            "## P0.1 render clip\n\nKind: code\nStyle: script\nMay change: `out/clip.mp4`\n\n"
+            "Run `tools/todo_helper.py`\n\nตรวจ:\n```text\nTest-Path out/clip.mp4\n```\n\nต้องได้: `True`\n\nถ้าไม่ผ่าน:\n1. fix\n"
+        )
+        p1 = (
+            "# P1\n\n## P1.1 qc\n\nKind: check\nStyle: steps\nMay change: `out/*`\non_fail_rewind: P0.1\n\n"
+            "Use `tools/todo_helper.py`\n\nเช็กก่อน:\n```text\npython -c \"pass\"\n```\n\n"
+            "ตรวจ:\n```text\npython -c \"import json; print('ok')\"\n```\n\nต้องได้: `ok`\n\nถ้าไม่ผ่าน:\n1. rewind\n"
+        )
+        self.write("STATE.md", state)
+        self.write("steps/P0.md", p0)
+        self.write("steps/P1.md", p1)
+        _, errors, warns = check_plan.check(self.root)
+        joined_err = "\n".join(errors)
+        joined_warn = "\n".join(warns)
+        self.assertIn("steps/: tasks are not in order", joined_err)
+        self.assertIn("tools/broken_helper.py: invalid Python helper", joined_err)
+        self.assertIn("P0.1: style is 'script' but tools/todo_helper.py still contains TODO", joined_err)
+        self.assertIn("P1.1: check task with on_fail_rewind cannot modify P0.1 deliverables", joined_err)
+        self.assertIn("May change allows root-level file(s)", joined_warn)
+        self.assertIn("shallow Check only tests file existence/size", joined_warn)
+        self.assertIn("media deliverable in May change without container/stream/duration probe", joined_warn)
 
 
 if __name__ == "__main__":

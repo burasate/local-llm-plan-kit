@@ -22,7 +22,7 @@ description: Let the small local model carry out a sealed STATE.md plan, while a
    - ไม่มีเลย: บอกให้ผู้ใช้เรียก `/llm-manager` ก่อน แล้วหยุด ห้ามวางแผนเอง
 2. รัน `python -X utf8 TOOL work PLAN --all`
 3. ดูผล:
-   - exit 0: รัน `report PLAN` เปิดดูผลงานจริงอย่างน้อย 1 task ต่อ phase แล้วรายงาน
+   - exit 0: รัน `report PLAN` เปิดดูผลงานจริงบนดิสก์อย่างน้อย 1 task ต่อ phase (ตรวจเนื้อหา/ความสมบูรณ์จริง ไม่ดูแค่ชื่อไฟล์ และเช็กว่ามีไฟล์แปลกปลอมถูกย้ายเข้า `.local_llm/quarantine/` หรือไม่) แล้วรายงาน
    - `BLOCKED`: ถ้าคุณคือ Claude, Codex/GPT หรือ Gemini ให้ซ่อมตาม "ขั้น 8" ใน `../llm-manager/SKILL.md` ถ้าเป็นโมเดลอื่น ให้รายงาน `BLOCKED.md` แล้วหยุด
    - `ERROR`: รายงานข้อความจริงแล้วหยุด
 
@@ -33,9 +33,9 @@ description: Let the small local model carry out a sealed STATE.md plan, while a
 ทำซ้ำจนจบ:
 
 1. รัน `python -X utf8 TOOL next PLAN`
-2. ทำตาม task ที่แสดง ทีละข้อ ตามลำดับ
+2. ทำตาม task ที่แสดง ทีละข้อ ตามลำดับ (ต้องเขียนหรืออัปเดตไฟล์ผลงานใน `แก้ไขได้` จริง ห้ามทิ้งไฟล์เก่าค้างไว้เฉยๆ)
 3. คัดลอกคำสั่ง `done` ที่ท้ายผลของ `next` ไปรัน
-4. ได้ `PASS`: กลับไปข้อ 1
+4. ได้ `PASS` หรือข้อความ `Rewound to ... Run: next`: กลับไปข้อ 1
 5. ได้ `FAIL`: ทำตาม "What to do now" แล้วรัน `done` เดิม เพิ่ม `--note "สาเหตุและวิธีแก้"`
 6. ได้ `BLOCKED`, `ERROR` หรือ `ALL TASKS DONE`: หยุดและรายงานข้อความนั้น
 

@@ -1,11 +1,14 @@
 """Detect files that a task changed without permission. Read-only, standard library only."""
 import fnmatch
+import hashlib
 import os
 from pathlib import Path
 
+SMALL_HASH_LIMIT = 1_048_576  # bytes; detects same-size overwrites within one clock tick
+
 
 def snapshot(root, ignore_dirs, skip=()):
-    """Return {relative path: [size, mtime]}. `skip` holds absolute paths to leave out."""
+    """Return {relative path: [size, mtime_ns, optional sha1]}. `skip` holds absolute paths to leave out."""
     root = Path(root).resolve()
     skip = {os.path.normcase(str(path)) for path in skip}
     ignored = {name.casefold() for name in ignore_dirs}
@@ -22,7 +25,13 @@ def snapshot(root, ignore_dirs, skip=()):
             except OSError:
                 continue  # deleted while walking, or a broken link
             # Lists, not tuples, so a snapshot survives a round trip through JSON.
-            files[Path(path).relative_to(root).as_posix()] = [info.st_size, info.st_mtime_ns]
+            entry = [info.st_size, info.st_mtime_ns]
+            if info.st_size <= SMALL_HASH_LIMIT:
+                try:
+                    entry.append(hashlib.sha1(Path(path).read_bytes()).hexdigest())
+                except OSError:
+                    pass
+            files[Path(path).relative_to(root).as_posix()] = entry
     return files
 
 

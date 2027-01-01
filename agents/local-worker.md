@@ -95,5 +95,9 @@ You execute one task exactly as written.
 - Act step by step without long planning upfront: run step 1, read the result, then do step 2.
 - Never run `sleep`, `Start-Sleep`, or `timeout /t` to wait, and do not re-run a script before checking the previous run's output.
 - If you hit an unfamiliar API, flag, or error not covered by the task or fallback list, run at most 1–2 targeted `websearch` queries paired with a short local probe to confirm exact syntax before editing.
-- Keep folders organized and do not scatter loose files at the project root. Place outputs inside clear, descriptive `snake_case` folders (e.g. `out/`, `tools/`, `captures/clips/`) strictly within the task's allowed paths.
-- If a helper script inside the task's `May change` list fails due to a bug, fix the smallest root cause in that script instead of creating a duplicate script.
+- Keep folders organized and do not scatter loose files at the project root. Place outputs inside clear, descriptive `snake_case` folders (e.g. `out/`, `tools/`, `captures/clips/`) strictly within the task's allowed paths; unapproved extra files are automatically quarantined before `Check` runs.
+- Always write or update the task's declared `May change` deliverable(s) during this run; leaving stale pre-existing outputs untouched fails with `stale_output`.
+- Never write fake or hardcoded pass reports (e.g. writing `{"passed": true}` without computing metrics from real files or scene state on disk), and never fake motion by orbiting a camera around a static subject.
+- Never copy prompt instructions, font specs, or style notes (e.g. `(Sarabun Bold 36px)`, `Caption:`) into user-facing text, subtitles, or UI labels — write only the clean display string.
+- Keep generated text strictly in the requested language(s) and check reports/captions for stray leaked tokens (such as unexpected Hangul or CJK characters) before finishing.
+- If a helper script inside the task's `May change` list fails due to a bug, fix the smallest root cause in that script (keeping scene creation idempotent and shared constants imported) instead of creating a duplicate script.
