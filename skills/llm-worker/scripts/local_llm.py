@@ -25,7 +25,6 @@ Standard library only. Settings are in ../config.json.
 Exit code: 0 = ok, 1 = failed, 2 = wrong usage or setup, 3 = plan is blocked.
 """
 import argparse
-import base64
 import threading
 import fnmatch
 import hashlib
@@ -783,19 +782,13 @@ def shell_command(command):
     """Run multi-line check/preflight commands fail-fast on both Windows PowerShell and POSIX sh."""
     if os.name != "nt":
         return ["sh", "-e", "-c", command]
-    b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
-    ps = (
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; "
-        "$env:PYTHONUTF8='1'; "
-        f"$raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')); "
-        "$err=$null; $ast=[Management.Automation.Language.Parser]::ParseInput($raw,[ref]$null,[ref]$err); "
-        "if($err){Write-Error $err[0].ToString(); exit 1}; "
-        "foreach($s in $ast.EndBlock.Statements){ "
-        "$Error.Clear(); $global:LASTEXITCODE=$null; . ([scriptblock]::Create($s.Extent.Text)); "
-        "if($null -ne $global:LASTEXITCODE){ if($global:LASTEXITCODE -ne 0){ exit $global:LASTEXITCODE } } "
-        "elseif(-not $? -or $Error.Count -gt 0){ exit 1 } }"
-    )
-    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps]
+    # The command is written as plain text, so that people and virus scanners can read what is going to run.
+    folder = Path(tempfile.gettempdir()) / "local_llm_checks"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{hashlib.sha256(command.encode('utf-8')).hexdigest()[:16]}.ps1"
+    path.write_text(command, encoding="utf-8-sig")          # Windows PowerShell 5.1 needs the mark to read Thai
+    return ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(Path(__file__).resolve().parent / "run_check.ps1"), str(path)]
 
 
 def run_check(config, plan, task, cwd=None):
