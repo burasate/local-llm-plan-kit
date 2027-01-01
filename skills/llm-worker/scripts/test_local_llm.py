@@ -972,6 +972,60 @@ class ToolTest(unittest.TestCase):
         _, lout = self.run_command(tool.cmd_learn, plan=None)
         self.assertIn("Reusable probe KB: 2 verified fact(s), 1 shared snippet(s)", lout)
 
+    def test_worker_eta_calibration_ticks_logging_and_status(self):
+        self.run_command(tool.cmd_seal)
+        # Seed history so pace calibrates from completed runs of this plan (2x slower than estimate).
+        plan_rows = [
+            {"plan": "p1", "run": "r1", "task": "P0.0", "attempt": 1, "mode": "work",
+             "start": "2027-01-01T10:00:00+07:00", "end": "2027-01-01T10:01:00+07:00",
+             "result": "pass", "timing_ok": True, "estimate": 30, "sec": 60.0,
+             "work_sec": 50.0, "wait_sec": 10.0, "model": "test/model", "kind": "edit", "style": "steps"}
+        ]
+        now = 1_700_000_000.0
+        snap = tool.build_eta_snapshot(
+            self.config, tool.Plan(self.root), "test/model", current_task="P0.1",
+            elapsed_sec=0.0, shared_rows=[], plan_rows=plan_rows, now=now,
+        )
+        self.assertEqual((snap["pace"], snap["source"], snap["tasks_left"]), (2.0, "plan", 2))
+        self.assertGreater(snap["task_est_sec"], 0.0)
+        self.assertEqual(snap["plan_rem_sec"], round(snap["task_est_sec"] + snap["future_sec"], 1))
+
+        # Live tick switches to overdue once elapsed exceeds task estimate.
+        tick_ok = tool.tick_eta_snapshot(snap, elapsed_sec=10.0, now=now + 10.0)
+        self.assertFalse(tick_ok["task_overdue"])
+        self.assertEqual(tick_ok["task_rem_sec"], round(snap["task_est_sec"] - 10.0, 1))
+        self.assertIn("ETA ", tool.format_eta_tick(tick_ok))
+
+        tick_over = tool.tick_eta_snapshot(snap, elapsed_sec=snap["task_est_sec"] + 25.0, now=now + 500.0)
+        self.assertTrue(tick_over["task_overdue"])
+        self.assertEqual(tick_over["task_overdue_sec"], 25.0)
+        self.assertIn("ETA over +25s", tool.format_eta_tick(tick_over))
+
+        # End-to-end cmd_work writes eta.json + eta.log (including progress tick) and prints ETA verbosity.
+        def worker_with_tick(config, name, role, message, cwd, attachment=None, on_progress=None, **_):
+            if on_progress:
+                self.assertIn("ETA ", on_progress(15.0))
+            self.write("P0.txt", "ok")
+            return self.reply("done")
+
+        with mock.patch.object(tool, "call_model", worker_with_tick):
+            code, out = self.run_command(tool.cmd_work, task="P0.1")
+        self.assertEqual(code, 0)
+        self.assertIn("📅 ETA:", out)
+        self.assertIn("⏱️  ETA task ~", out)
+        self.assertIn("⏱️  ETA updated:", out)
+
+        eta_json = json.loads((self.root / ".local_llm" / "eta.json").read_text(encoding="utf-8"))
+        self.assertEqual((eta_json["state"], eta_json["tasks_left"]), ("paused", 1))
+        eta_log = (self.root / ".local_llm" / "eta.log").read_text(encoding="utf-8")
+        for event in ("start", "task_start", "tick", "task_pass", "paused"):
+            self.assertIn(event, eta_log)
+
+        scode, sout = self.run_command(tool.cmd_status)
+        self.assertEqual(scode, 0)
+        self.assertIn("eta: 1 left", sout)
+        self.assertIn("-> finish ~", sout)
+
 
 if __name__ == "__main__":
     unittest.main()

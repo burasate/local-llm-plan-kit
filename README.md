@@ -18,7 +18,7 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 | ติด error loop / เหตุผลบิดเบือน | 🧩 มี playbook, fallback, retry limit และสถานะ `[?]` `BREAKDOWN` เพื่อแตกงานย่อย |
 | Overthinking | ⏱️ มี timeout ต่อ task, live polling ดูสถานะสด และ interrupt session ถึงฝั่ง server |
 
-> 📺 **Live status ของน้อง (`work`):** `🚀` เริ่ม task · `⏳` รอตอบ · `⌛` ยังค้างอยู่ที่ step เดิม · `💬` กำลังตอบ · `🔧` กำลังเรียก tool · `📊` สรุป token/เวลา · `✅` ผ่าน · `❌` ไม่ผ่าน
+> 📺 **Live status ของน้อง (`work`):** `🚀` เริ่ม task · `📅`/`⏱️` ETA เสร็จกี่โมง (อัปเดตทุก 15 วิและทุกครั้งที่ task จบ/retry/rewind พร้อม log ลง `.local_llm/eta.json` และ `eta.log`) · `⏳` รอตอบ · `⌛` ยังค้างอยู่ที่ step เดิม · `💬` กำลังตอบ · `🔧` กำลังเรียก tool · `📊` สรุป token/เวลา · `✅` ผ่าน · `❌` ไม่ผ่าน
 
 ## ⚖️ Subagent ทั่วไป vs local-llm-plan-kit
 
@@ -183,7 +183,7 @@ python -X utf8 local_llm.py doctor
 | Command | หน้าที่ |
 |---|---|
 | `doctor` | health check ของ installation และ model connection |
-| `status <plan>` | ดู progress |
+| `status <plan>` | ดู progress และ ETA เสร็จกี่โมง |
 | `work <plan> --all` | execute ต่อจนจบ plan |
 | `report <plan>` | ดู timing และจำนวน attempts |
 | `review <plan> P1.2 accept` | approve งาน creative |

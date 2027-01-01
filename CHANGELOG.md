@@ -10,6 +10,9 @@
   - เพิ่มคำสั่ง `probe search`, `probe list`, `probe record`, และ `probe export` เก็บการ์ดความรู้แบบ upsert ตาม `(topic, key, os)` ลง `~/.local/share/local_llm/probes.jsonl`, `kb.md`, และ `snippets/<topic>/<key>.<ext>`
   - บังคับผูกคำสั่งยืนยันจริง (`--cmd`) ก่อนเข้าคลังกลาง, ตรวจ syntax ของ Python snippet อัตโนมัติ, แทนที่ path โปรเจกต์/ผู้ใช้ด้วย `<PROJECT>`/`<HOME>`, และบล็อกข้อความที่มี secret/token
   - อัปเดต `install.py --uninstall --purge` ให้ล้าง `probes.jsonl`, `kb.md`, `active_prep/`, และ `snippets/` อย่างปลอดภัยโดยไม่แตะไฟล์ส่วนตัวอื่น
+- **ระบบ ETA สดของ Worker (`eta.json` + `eta.log`):**
+  - คำนวณเวลาที่คาดว่าจะเสร็จ (`task_eta`, `plan_eta` เป็นเวลาจริงบนนาฬิกา) โดยเทียบ `pace` จากผลรันจริงในแผนนี้ก่อน แล้วค่อย fallback ไปประวัติใน ledger / ค่า estimate ของ task
+  - แสดง ETA และอัปเดตสดทุก `PROGRESS_EVERY` (15s) ระหว่าง `work` (รวมขึ้น `ETA over +...` เมื่อเกินเวลาคาด), สรุปใหม่ทุกครั้งที่เริ่ม task / ผ่าน / retry / rewind / blocked / เสร็จสิ้น, บันทึกล่าสุดลง `<plan>/.local_llm/eta.json` และต่อท้ายประวัติลง `<plan>/.local_llm/eta.log`, และแสดง ETA ใน `status`
 
 ## 0.3.0
 
