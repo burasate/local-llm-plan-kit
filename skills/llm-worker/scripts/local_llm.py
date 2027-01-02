@@ -31,6 +31,7 @@ Standard library only. Settings are in ../config.json, and a project can have it
   python -X utf8 local_llm.py lab     add <lab folder> NAME --why "..." [--from 02]
   python -X utf8 local_llm.py lab     run <lab folder> 02 [--outputs DIR ...]
   python -X utf8 local_llm.py lab     promote <lab folder> 02 --to tools/x.py [--snippet TOPIC/KEY --fact "..."] [--replace]
+  python -X utf8 local_llm.py lab     handover <lab folder> --run CMD --check CMD --expect TEXT --reads PATH ... --writes PATH ...
 
 Exit code: 0 = ok, 1 = failed, 2 = wrong usage or setup, 3 = plan is blocked.
 """
@@ -57,6 +58,7 @@ from statistics import median
 import check_plan
 import creative
 import guard
+import handover
 import kb
 import lab
 import ledger
@@ -2704,6 +2706,8 @@ def cmd_lab(config, args):
         if action == "compare":
             print(lab.report(room, limits["max_rounds"]))
             return 0
+        if action == "handover":
+            return hand_over(config, args, room)
         runner = lab.Runner(room, run_process, tmp_dir(room.project, "lab"), config["timeout_sec"]["check"],
                             config["bench"]["max_copy_mb"])
         start = time.time()
@@ -2730,6 +2734,38 @@ def cmd_lab(config, args):
             update_prep(config, None, probe_sec=time.time() - start)
     except ValueError as exc:  # LabError, and the errors of kb.py
         raise SetupError(str(exc)) from exc
+
+
+def hand_over(config, args, room):
+    """Rehearse a promoted tool with its check, then write, examine and seal a plan of one task."""
+    folder = handover.plan_folder(room, args.dir, args.replace)  # first, because it costs nothing
+    job = handover.Job(room, args.run, args.check, args.expect, args.reads, args.writes, args.goal)
+    timeout, start = config["timeout_sec"]["check"], time.time()
+
+    def shell(command, cwd):
+        return run_process(shell_command(command, cwd), cwd, timeout)
+
+    try:
+        lines, seconds, others = handover.Rehearsal(job, shell, matches, tmp_dir(room.project, "lab"),
+                                                    config["bench"]["max_copy_mb"], config["ignore_dirs"]).prove()
+    finally:
+        update_prep(config, None, probe_sec=time.time() - start)
+    print("\n".join(lines), flush=True)
+    tmp_dir(room.project, "private")  # creates the folder together with its .gitignore
+    exam = handover.write_plan(job, folder, seconds, others)
+    errors = handover.problems(folder, room.project)
+    if errors:
+        raise SetupError("the written plan has mistakes: " + "; ".join(errors))
+    common = {"plan": str(folder), "model": args.model}
+    if cmd_stress(config, argparse.Namespace(**common, exam=str(exam), final=True, quick=True, repeat=None)):
+        print("FAIL the small model did not pass the exam, so the plan is not sealed. Read the wrong answers above. "
+              "Run the same command once more, or make a normal plan")
+        return 1
+    if cmd_seal(config, argparse.Namespace(**common, project=str(room.project), untested=False,
+                                           manager_model=args.manager_model)):
+        return 1
+    print(f"READY the plan is in {folder}. NEXT: /llm-worker, or work \"{folder}\" --all. For new data: repeat, then work")
+    return 0
 
 
 # ---------- bench ----------
@@ -3002,7 +3038,8 @@ def build_parser():
                         ("add", "start the next attempt as a copy of an earlier one"),
                         ("run", "run one attempt, measure it and compare"),
                         ("compare", "show the table again"),
-                        ("promote", "test the winner on unseen samples and copy it to the project")):
+                        ("promote", "test the winner on unseen samples and copy it to the project"),
+                        ("handover", "rehearse a promoted tool, then write, examine and seal a plan of one task")):
         sub = lab_sub.add_parser(name, help=about, description=about)
         sub.set_defaults(function=cmd_lab)
         if name != "new":
@@ -3025,6 +3062,18 @@ def build_parser():
             sub.add_argument("--fact", help="what the snippet does and when to use it")
             sub.add_argument("--gotcha")
             sub.add_argument("--replace", action="store_true", help="the user agreed to overwrite")
+        if name == "handover":
+            sub.add_argument("--run", required=True, metavar="CMD", help="starts the promoted tool, from the project folder")
+            sub.add_argument("--check", required=True, metavar="CMD",
+                             help="works out the answer from the input in another way and compares it with the result")
+            sub.add_argument("--expect", required=True, metavar="TEXT", help="the whole line that the check prints when all is right")
+            sub.add_argument("--reads", required=True, nargs="+", metavar="PATH", help="input files and folders")
+            sub.add_argument("--writes", required=True, nargs="+", metavar="PATH", help="result files and folders")
+            sub.add_argument("--goal", help="one sentence (default: the goal of the lab)")
+            sub.add_argument("--dir", help="folder for the plan (default: the project folder)")
+            sub.add_argument("--replace", action="store_true", help="make the plan of an earlier handover again")
+            sub.add_argument("--model")
+            sub.add_argument("--manager-model")
 
     agents = add("agents", cmd_agents, "plan")
     agents.add_argument("--project", help="folder where the work happens, before the plan is sealed")

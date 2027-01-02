@@ -36,6 +36,12 @@ def load(folder):
     return about, sorted(rows, key=lambda row: (row["set"], list(ARMS).index(row["arm"]), row["round"]))
 
 
+def load_shortcut(folder):
+    """Rounds 2 and 3 of `coach`, measured again with `lab handover` of kit 0.8.0. Empty when there are none."""
+    path = Path(folder) / "shortcut.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] if path.is_file() else []
+
+
 def tokens(row, who):
     return sum(row[who][kind] for kind in KINDS)
 
@@ -62,13 +68,14 @@ def clock(seconds):
 
 
 class Report:
-    def __init__(self, about, rows):
+    def __init__(self, about, rows, shortcut=()):
         # Only sets that `solo` and `coach` both finished can be compared.
         full = {item for item in {row["set"] for row in rows}
                 if all(sum((row["set"], row["arm"]) == (item, arm) for row in rows) == 5 for arm in MAIN)}
         self.about, self.rows, self.sets = about, [row for row in rows if row["set"] in full], sorted(full)
         if not full:
             raise SystemExit("no set is finished yet")
+        self.shortcut = {(row["set"], row["round"]): row for row in shortcut if row["set"] in full}
 
     def pick(self, arm, number=None):
         return [row for row in self.rows if row["arm"] == arm and number in (None, row["round"])]
@@ -162,6 +169,32 @@ class Report:
         out.append(f"- **ความเร็วรอบ 3–5:** โมเดลเล็กที่มีแผนเร็วเป็น {spread(late, lambda value: f'{value:.1f}')} เท่าของโมเดลใหญ่ทำเอง")
         return out
 
+    def shortcut_part(self):
+        """Round 2 with the full plan and with the shortcut, for the same lab, tool and data."""
+        sets = [item for item in self.sets if (item, 2) in self.shortcut]
+        if not sets:
+            return []
+        old, new = ([self.one(item, "coach", 2) for item in sets], [self.shortcut[item, 2] for item in sets])
+        later = [row for (item, number), row in self.shortcut.items() if number > 2]
+
+        def line(name, measure, form=short):
+            return f"| {name} | {' | '.join(spread([measure(row) for row in rows], form) for rows in (old, new))} |"
+        points = []
+        for item, row in zip(sets, new):
+            solo = sum(tokens(other, "big") for other in self.pick("solo") if other["set"] == item) / 5
+            points.append(max(3, math.ceil((tokens(self.one(item, "coach", 1), "big") + tokens(row, "big")) / solo)))
+        return [
+            "**ตั้งแต่ 0.8.0: รอบ 2 ใช้ทางลัด `lab handover`**", "",
+            "| เฉพาะรอบ 2 (วางแผน สอบ และทำ) | แผนเต็ม (0.7.0) | ทางลัด (0.8.0) |", "|---|---:|---:|",
+            f"| **ผลถูกต้องทั้งไฟล์** | {sum(row['ok'] for row in old)}/{len(old)} | {sum(row['ok'] for row in new)}/{len(new)} |",
+            line("**Token โมเดลใหญ่**", lambda row: tokens(row, "big")),
+            line("**ค่าใช้จ่ายโมเดลใหญ่** ¹", lambda row: price(row, "big")),
+            line("**Token โมเดลเล็ก**", lambda row: tokens(row, "small")),
+            line("**เวลา**", lambda row: row["sec"], clock), "",
+            f"<sub>ค่ากลางจาก {len(sets)} ชุด ใช้ lab เครื่องมือ และข้อมูลเดิมของ B ทำใหม่เฉพาะรอบ 2 และรอบ 3 "
+            f"(รอบ 3 ถูก {sum(row['ok'] for row in later)}/{len(later)} โดยไม่ใช้โมเดลใหญ่) · ถ้ารวมกับรอบ 1 เดิม จุดคุ้มทุนตาม token "
+            f"<b>คาดว่า</b>เร็วขึ้นเป็นรอบที่ {spread(points, lambda value: f'{value:.0f}')} เป็นการคำนวณ ยังไม่ได้วัดครบ 5 รอบ</sub>", ""]
+
     def names(self):
         return f"{self.about['big']} กับ {self.about['small']}"
 
@@ -179,7 +212,7 @@ class Report:
 
     def block(self):
         return "\n".join([START, "", "![กราฟผล benchmark](examples/benchmark/chart.svg)", "", *self.summary(), "", self.small_print(), "",
-                          *self.verdict(), "", *self.small_alone(), END])
+                          *self.verdict(), "", *self.shortcut_part(), *self.small_alone(), END])
 
     def page(self):
         bad = [f"- ชุด {row['set']} {ARMS[row['arm']]} รอบ {row['round']}: ถูก {row['right']}/{row['of']} — {row['problem'] or '-'}"
@@ -190,7 +223,7 @@ class Report:
             "# ผล benchmark", "", f"{self.names()} · {len(self.sets)} ชุด · {self.about['date']} · kit {self.about['kit']} · "
             f"{self.about['opencode']}", "", "ไฟล์นี้สร้างจาก `results/` ด้วย `python report.py build` ห้ามแก้มือ", "",
             "![กราฟ](chart.svg)", "", "## รวม 5 รอบ", "", *self.summary(), "", self.small_print(), "", *self.verdict(), "",
-            *self.small_alone(), "## แยกรอบ", "", *self.by_round(), "",
+            *self.shortcut_part(), *self.small_alone(), "## แยกรอบ", "", *self.by_round(), "",
             f"Attempt ของโมเดลเล็กใน B ที่ไม่ผ่านตัวตรวจ รวมทุกชุด ไม่รวมการซ้อมในสำเนา: รอบ 1–2 = {fails[0]}, รอบ 3–5 = {fails[1]}", "",
             "## รอบที่ผิด", "", *(bad or ["ไม่มี"]), "", *([notes, ""] if notes else [])])
 
@@ -293,7 +326,7 @@ def save(path, text):
 
 
 def build():
-    report = Report(*load(SAVED))
+    report = Report(*load(SAVED), load_shortcut(SAVED))
     save(HERE / "chart.svg", report.chart())
     save(HERE / "RESULTS.md", report.page())
     save(README, with_block(README.read_text(encoding="utf-8"), report.block()))

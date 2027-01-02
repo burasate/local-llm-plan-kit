@@ -175,17 +175,28 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(none.small_alone(), [])
         ElementTree.fromstring(none.chart())
 
+    def test_shortcut_is_compared_with_the_same_sets(self):
+        about, rows = made_up(1_000_000)
+        self.assertEqual(report.Report(about, rows).shortcut_part(), [])
+        again = [{**next(row for row in rows if (row["set"], row["arm"], row["round"]) == (1, "coach", 2)), "arm": "light",
+                  "big": {"calls": 1, "fresh": 100_000, "write": 0, "read": 0, "out": 0}}]
+        again += [{**again[0], "set": 9}]  # a set that was not compared
+        words = "\n".join(report.Report(about, rows, again).shortcut_part())
+        self.assertIn("| **Token โมเดลใหญ่** | 500K | 100K |", words)
+        self.assertIn("ค่ากลางจาก 1 ชุด", words)
+        self.assertIn("เป็นรอบที่ 6 ", words)
+
     def test_chart_is_valid(self):
         ElementTree.fromstring(report.Report(*made_up(1_000_000)).chart())
 
     def test_published_files_match_the_results(self):
-        found = report.Report(*report.load(report.SAVED))
+        found = report.Report(*report.load(report.SAVED), report.load_shortcut(report.SAVED))
         self.assertEqual((report.HERE / "RESULTS.md").read_text(encoding="utf-8"), found.page())
         self.assertEqual((report.HERE / "chart.svg").read_text(encoding="utf-8"), found.chart())
         self.assertIn(found.block(), report.README.read_text(encoding="utf-8"))
 
     def test_published_results_are_judged_and_private(self):
-        text = (report.SAVED / "results.jsonl").read_text(encoding="utf-8") + (report.SAVED / "about.json").read_text(encoding="utf-8")
+        text = "".join((report.SAVED / name).read_text(encoding="utf-8") for name in ("results.jsonl", "shortcut.jsonl")) + (report.SAVED / "about.json").read_text(encoding="utf-8")
         self.assertNotRegex(text, r"[A-Za-z]:[\\/]|Users|dgx")
 
 

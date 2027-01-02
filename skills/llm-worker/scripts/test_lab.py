@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import handover
 import kb
 import lab
 import local_llm as tool
@@ -28,7 +29,9 @@ def example():
     return module
 
 
-class LabTest(unittest.TestCase):
+class LabCase(unittest.TestCase):
+    """A project with the example lab, and the command line."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -71,6 +74,8 @@ class LabTest(unittest.TestCase):
     def rows(self, kind):
         return [row for row in lab.Lab(self.room).rows() if row["kind"] == kind]
 
+
+class LabTest(LabCase):
     # ---------- the whole loop ----------
 
     def test_whole_loop(self):
@@ -406,6 +411,178 @@ class LabTest(unittest.TestCase):
         tool.save_json(self.project / ".local_llm/settings.json", {"lab": {"max_rounds": 2}})
         args = tool.build_parser().parse_args(["lab", "compare", str(self.room)])
         self.assertEqual(tool.project_settings(args)[1], {"lab": {"max_rounds": 2}})
+
+
+CHECK = '''"""Find the beats again in another way: the middle of every stretch that is far above the noise."""
+import json
+import re
+from pathlib import Path
+
+rows = Path("data/signal.csv").read_text(encoding="utf-8").split()[1:]
+text = "".join("x" if float(row.split(",")[1]) >= 30 else "." for row in rows)
+want = [(part.start() + part.end() - 1) / 2 for part in re.finditer(r"x(?:\\.{0,15}x)*", text)]
+got = json.loads(Path("out/beats.json").read_text(encoding="utf-8"))
+print("OK beats" if len(want) == len(got) and all(abs(a - b) < 3 for a, b in zip(want, got)) else f"WRONG {want} {got}")
+'''
+
+
+class HandoverTest(LabCase):
+    """A promoted tool becomes a sealed plan with one command. Only the exam is played by a stand-in."""
+
+    def setUp(self):
+        super().setUp()
+        self.ok("check", self.room)
+        for number in ("01", "02"):
+            self.ok("run", self.room, number)
+        self.ok("promote", self.room, "02", "--to", "tools/find_beats.py")
+        with contextlib.redirect_stdout(io.StringIO()):
+            example().record(self.project / "made", 9)
+        shutil.copytree(self.project / "made/input", self.project / "data")
+        shutil.rmtree(self.project / "made")
+        self.write("checks/beats.py", CHECK)
+        self.exam = mock.Mock(return_value=(True, 900, []))
+        self.real_shell = tool.shell_command
+        manager = {"model": "big", "human_wait_sec": 0, "in": 0, "out": 0}
+        # Started without a shell, because PowerShell needs a second for each of the many trials.
+        for name, value in (("run_exam", self.exam), ("inspect_manager_session", mock.Mock(return_value=manager)),
+                            ("shell_command", lambda command, root: [sys.executable, "-B", *command.split()[1:]])):
+            patch = mock.patch.object(tool, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.config.update(model="x/small", allowed_models=["x/*"])
+
+    def write(self, name, text):
+        path = self.project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    def words(self, **change):
+        given = {"run": "python tools/find_beats.py data out", "check": "python checks/beats.py", "expect": "OK beats",
+                 "reads": "data", "writes": "out/beats.json", **change}
+        return ["handover", self.room, *(word for name, value in given.items() if value is not None
+                                         for word in (f"--{name}", *([value] if isinstance(value, str) else value)))]
+
+    def test_one_command_gives_a_sealed_plan(self):
+        out = self.ok(*self.words())
+        for part in ("work in a copy", "missing or cut in half", "works with 3 other batch(es), and old results are refused",
+                     "SEALED 1 tasks, tested", "READY"):
+            self.assertIn(part, out)
+        self.assertNotIn("WARN", out)
+        plan = tool.Plan(self.project)
+        plan.verify_seal()
+        self.assertEqual(tool.check_plan.check(self.project)[1:], ([], []))
+        self.assertEqual(tool.plan_mix(self.config, plan)["level"], "auto")
+        self.assertFalse((self.project / "out/beats.json").exists(), "the rehearsal may not do the job itself")
+        self.assertEqual(list((self.project / ".tmp/llm/lab").iterdir()), [])
+        packet = plan.packet("P0.1")
+        for part in ("python tools/find_beats.py data out", "OK beats", "R4"):
+            self.assertIn(part, packet)
+        self.assertNotIn("lab/", "".join(path.read_text(encoding="utf-8") for path in
+                                         (self.project / "STATE.md", self.project / "CONTEXT.md", self.project / "steps/P0.md")))
+        questions = tool.load_exam(self.project / ".tmp/llm/private/exam_find_beats.json", plan)
+        self.assertEqual({item["type"] for item in questions}, set(tool.TYPES))
+        self.assertNotIn("Preflight", packet)
+        with mock.patch.object(tool, "shell_command", self.real_shell):
+            tool.preflight(self.config, plan, "P0.1")
+        self.assertTrue((self.project / "out").is_dir(), "the tool of the lab needs a folder for its result")
+        # The plan really works: the command of the packet passes the check of the plan, also after `repeat`.
+        for _ in range(2):
+            tool.run_process(tool.shell_command("python tools/find_beats.py data out", self.project), self.project, 60)
+            self.assertTrue(tool.run_check(self.config, plan, "P0.1")["passed"])
+            plan.record("P0.1", "x", "ok", "")
+            with contextlib.redirect_stdout(io.StringIO()):
+                tool.cmd_repeat(self.config, tool.build_parser().parse_args(["repeat", str(self.project)]))
+            plan.reload()
+
+    def test_a_plan_is_replaced_only_when_it_is_ours(self):
+        self.ok(*self.words())
+        self.refused("sealed plan of an earlier handover", *self.words())
+        self.assertIn("READY", self.ok(*self.words(), "--replace"))
+        kept = list((self.project / ".local_llm/history").glob("handover-*"))
+        self.assertEqual(len(kept), 1)
+        self.assertTrue((kept[0] / "STATE.md").is_file() and (kept[0] / "steps/P0.md").is_file())
+        (self.project / ".local_llm/handover.json").unlink()
+        self.refused("holds another plan", *self.words(), "--replace")
+        self.assertIn("READY", self.ok(*self.words(), "--dir", "plans/beats"))
+        tool.Plan(self.project / "plans/beats").verify_seal()
+        self.refused("outside the project", *self.words(), "--dir", "..")
+        self.refused("choose a folder", *self.words(), "--dir", "lab/x")
+
+    def test_a_failed_exam_is_not_sealed_and_can_be_repeated(self):
+        self.exam.return_value = (False, 900, ["order"])
+        code, out = self.cli(*self.words())
+        self.assertEqual(code, 1)
+        self.assertIn("not sealed", out)
+        self.assertFalse((self.project / ".local_llm/plan.lock.json").exists())
+        self.exam.return_value = (True, 900, [])
+        self.assertIn("READY", self.ok(*self.words()))
+
+    def test_weak_checks_are_refused(self):
+        self.exam.side_effect = AssertionError("no model time for a check that proves nothing")
+        read = "import json\nfrom pathlib import Path\nfile = Path('out/beats.json')\n"
+        for text, source in (
+                ("although out/beats.json is missing", "print('OK beats')"),
+                ("although half of", read + "file.read_bytes()\nprint('OK beats')"),
+                ("changed numbers", read + "json.loads(file.read_text())\nprint('OK beats')"),
+                ("accepts the result of the project data", None),
+                ("does not print 'OK beats'", "print('OK beat')"),
+                ("repeat its mistakes", "import sys\nsys.path.insert(0, 'tools')\nfrom tools.find_beats import found\n"),
+                ("syntax error", "print(")):
+            if source is None:  # holds the answer of the first batch, whatever batch it is used for
+                (self.project / "out").mkdir()
+                tool.run_process(tool.shell_command("python tools/find_beats.py data out", self.project), self.project, 60)
+                answer = (self.project / "out/beats.json").read_text(encoding="utf-8")
+                shutil.rmtree(self.project / "out")
+                source = read + ("source = Path('data/signal.csv').read_text()\n"
+                                 f"good = file.read_text() == {answer!r} or source != {(self.project / 'data/signal.csv').read_text()!r}"
+                                 " and bool(json.loads(file.read_text()))\nprint('OK beats' if good else 'WRONG')")
+            self.write("checks/beats.py", source)
+            with self.subTest(text):
+                self.refused(text, *self.words())
+                self.assertFalse((self.project / "STATE.md").exists())
+
+    def test_a_check_that_names_the_tool_is_pointed_out(self):
+        self.write("checks/beats.py", CHECK + "# made by find_beats.py\n")
+        self.assertIn("WARN checks/beats.py mentions find_beats.py", self.ok(*self.words()))
+
+    def test_wrong_input_is_refused(self):
+        for text, change in (
+                ("must start a tool that this lab promoted: tools/find_beats.py", {"run": "python checks/beats.py data out"}),
+                ("full path of the project", {"run": f"python {self.project}/tools/find_beats.py data out"}),
+                ("is not allowed", {"run": "python tools/find_beats.py ../data out"}),
+                ("is not allowed", {"check": "python lab/find_beats/measure.py"}),
+                ("one line", {"check": "python checks/beats.py\npython x.py"}),
+                ("repeat its mistakes", {"check": "python tools/find_beats.py data out"}),
+                ("does not exist or is empty", {"reads": "nothing"}),
+                ("without wildcards", {"reads": "data/*"}),
+                ("and quotes", {"writes": "out/it's.json"}),
+                ("inside the project", {"writes": "../out"}),
+                ("folder of the kit", {"writes": "lab/out"}),
+                ("place for tools", {"writes": "tools/out.json"}),
+                ("read and written", {"writes": "data/beats.json"}),
+                ("not a valid pattern", {"expect": "re:("}),
+                ("also changed out/beats.json", {"writes": "out/other.json"}),
+                ("made no out/other.json", {"writes": ["out/beats.json", "out/other.json"]}),
+                ("ended with exit", {"run": "python tools/find_beats.py nothing out"})):
+            with self.subTest(text):
+                self.refused(text, *self.words(**change))
+        with (self.project / "tools/find_beats.py").open("a", encoding="utf-8") as handle:
+            handle.write("# changed\n")
+        self.refused("not the same as the file that passed", *self.words())
+        self.assertFalse((self.project / "STATE.md").exists())
+
+    def test_folder_as_result_and_data_of_another_shape(self):
+        self.write("more/limits.txt", "x")
+        out = self.ok(*self.words(writes="out/", reads=["data", "more/limits.txt"]))
+        self.assertIn("new data was not rehearsed", out)
+        self.assertEqual(tool.check_plan.task_info(tool.Plan(self.project).tasks["P0.1"])["allow"], ["out/*"])
+
+    def test_numbers_are_changed_visibly(self):
+        found = list(handover.other_numbers("a 0 12.50 0.05", 8))
+        self.assertEqual([(old, new) for old, new, _ in found], [("0", "7"), ("12.50", "22.50"), ("0.05", "0.06")])
+        self.assertEqual(found[1][2], "a 0 22.50 0.05")
+        self.assertEqual(len(list(handover.other_numbers("1 " * 50, 8))), 8)
+        self.assertEqual(list(handover.other_numbers("none", 8)), [])
 
 
 if __name__ == "__main__":

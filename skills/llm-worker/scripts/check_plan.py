@@ -431,7 +431,8 @@ def check(folder, project=None):
             names = ", ".join(task for task, _ in uses)
             warns.append(f"session key '{key}' mixes creative and non-creative tasks ({names})")
     for phase, kinds in sorted(phase_kinds.items()):
-        if kinds & {"code", "transform", "creative"} and "check" not in kinds:
+        alone = len(heads) == 1 and infos[heads[0]]["style"] == "script"  # its own Check is the review
+        if kinds & {"code", "transform", "creative"} and "check" not in kinds and not alone:
             warns.append(f"{phase}: has work tasks without a 'check' review/polish task")
     for src, target in rewinds:
         if target not in heads:
