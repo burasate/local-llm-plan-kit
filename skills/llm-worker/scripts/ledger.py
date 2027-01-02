@@ -227,6 +227,25 @@ def lessons(rows, minimum):
     return out
 
 
+def choices(rows, limit=20):
+    """The values that the model chose for each task, newest last, with the result and what the check measured."""
+    groups, out = {}, []
+    for row in rows:
+        if isinstance(row.get("values"), dict) and row.get("mode") not in NON_WORKER_MODES:
+            groups.setdefault(row.get("task") or "-", []).append(row)
+    for task, group in sorted(groups.items()):
+        good = sum(row.get("result") == "pass" for row in group)
+        hidden = f", the last {limit} are shown" if len(group) > limit else ""
+        out.append(f"- {task}: {len(group)} attempts, {good} passed{hidden}")
+        for row in group[-limit:]:
+            values = ", ".join(f"{name}={value!r}" for file in row["values"].values() if isinstance(file, dict)
+                               for name, value in file.items())
+            lines = [line.strip() for line in str(row.get("measured") or "").splitlines()]
+            seen = next((line for line in lines if line and line not in ("stdout:", "stderr:")), "-")
+            out.append(f"  {str(row.get('start', ''))[:16]} {row.get('result')}: {values or '-'} | check: {seen[:160]}")
+    return out
+
+
 def proposals(rows):
     """Failures that the model solved without a prepared fix: candidates for a playbook."""
     out = []

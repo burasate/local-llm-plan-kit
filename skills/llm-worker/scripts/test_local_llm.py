@@ -1355,6 +1355,35 @@ class CoachTest(ToolTest):
         self.assertNotIn("closer to the middle", packets[1])
         self.assertIn("closer to the middle", packets[2])
         self.assertEqual({row["level"] for row in self.rows()}, {"agentic"})
+        # Every choice is remembered with its result, also the wrong ones. That is the raw material for a condition.
+        name = "tools/params/p0_1.py"
+        self.assertEqual([row["values"][name] for row in self.rows()],
+                         [{"MIN_GAP": gap, "FILTER": "mean"} for gap in (90, 20, 30)])
+        self.assertIn("ok", self.rows()[-1]["measured"])
+        shared = (ledger.shared_dir(self.config) / "ledger.jsonl").read_text(encoding="utf-8")
+        for private in ("MIN_GAP", "measured", "values"):
+            self.assertNotIn(private, shared)
+        out = self.run_command(tool.cmd_learn, plan=str(self.root))[1]
+        self.assertIn("- P0.1: 3 attempts, 1 passed", out)
+        self.assertIn("fail: MIN_GAP=20, FILTER='mean' | check: no", out)
+        self.assertIn("pass: MIN_GAP=30, FILTER='mean' | check: ok", out)
+
+    def test_odd_values_do_not_stop_the_ledger(self):
+        self.plan_with(["params", "script"])
+        plan = tool.Plan(self.root)
+        info = {task: check_plan.task_info(body) for task, body in plan.tasks.items()}
+        self.write("tools/params/p0_1.py", "A = {1, 2}\nB = 1j\nC = len('x')\nD = (1, 2)\nE = True\n")
+        values = tool.chosen_values(plan, info["P0.1"])["tools/params/p0_1.py"]
+        json.dumps(values)
+        self.assertEqual((values["B"], values["C"], values["D"], values["E"]), ("1j", "(not a plain value)", "(1, 2)", True))
+        self.write("tools/params/p0_1.py", "A = (")
+        self.assertEqual(tool.chosen_values(plan, info["P0.1"]), {})
+        self.assertEqual(tool.chosen_values(plan, info["P0.2"]), {})
+        rows = [{"run": "r", "task": "P0.1", "result": "pass", "mode": "work", "values": {"f": {"A": n}}} for n in range(25)]
+        found = ledger.choices([*rows, {**rows[0], "mode": "bench"}, {"run": "r", "task": "P0.2"}])
+        self.assertEqual(len(found), 21)
+        self.assertIn("25 attempts, 25 passed, the last 20 are shown", found[0])
+        self.assertIn("A=24 | check: -", found[-1])
 
     def test_guidance_with_hints(self):
         self.config["max_attempts"] = 5

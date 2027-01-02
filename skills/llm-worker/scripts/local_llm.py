@@ -1239,6 +1239,21 @@ def finish_plan_prep(config, plan, task_count, worker_model=None, override_model
     return mgr_model, seal_count, entry
 
 
+def chosen_values(plan, info):
+    """{parameter file: {NAME: value}} as the model left it. A file that cannot be read is left out."""
+    out = {}
+    for name in check_plan.param_files(info) if info["style"] == "params" else ():
+        try:
+            found = check_plan.read_params((plan.project() / name).read_text(encoding="utf-8-sig"))
+        except (OSError, SyntaxError, ValueError):
+            continue  # the check of the task reports it, the ledger only remembers
+        # Anything that JSON cannot hold is kept as text, so an odd value never stops the work.
+        out[name] = {key: item["value"] if item["constant"] and isinstance(item["value"], (bool, int, float, str, type(None)))
+                     else repr(item["value"])[:200] if item["constant"] else "(not a plain value)"
+                     for key, item in found.items()}
+    return out
+
+
 def log_attempt(config, plan, task, run, number, stage, result, check, **more):
     info, end = check_plan.task_info(plan.tasks[task]), time.time()
     mgr_model = load_json(plan.meta / "plan.lock.json", {}).get("manager_model", "")
@@ -1257,6 +1272,9 @@ def log_attempt(config, plan, task, run, number, stage, result, check, **more):
              "level": (plan.level() or {}).get("level", ""),
              "error": "" if result == "pass" else check.get("output", "")[-TAIL:],
              "said": run["said"], **more}
+    values = chosen_values(plan, info) if run["mode"] != "bench" else {}  # bench works in a copy
+    if values:  # only in the plan: `ledger.PUBLIC` keeps both out of the shared ledger
+        entry.update(values=values, measured=check.get("output", "")[-TAIL:])
     ledger.append(config, plan.meta, entry)
 
 
@@ -2547,8 +2565,11 @@ def cmd_learn(config, args):
     write_atomic(folder / "lessons.md", text)
     print(text)
     if args.plan:
-        found = ledger.proposals(ledger.read(Plan(args.plan).meta))
+        rows = ledger.read(Plan(args.plan).meta)
+        found, chosen = ledger.proposals(rows), ledger.choices(rows)
         print("## Candidates for playbook.json\n\n" + ("\n".join(found) or "none"))
+        if chosen:
+            print("\n## Values that the model chose (candidates for a condition in code)\n\n" + "\n".join(chosen))
     return 0
 
 
