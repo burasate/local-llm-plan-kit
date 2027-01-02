@@ -1,6 +1,6 @@
 """Run and examine a small local model on a STATE.md plan, through `opencode run`.
 
-Standard library only. Settings are in ../config.json.
+Standard library only. Settings are in ../config.json, and a project can have its own (see `config`).
 
   python -X utf8 local_llm.py doctor  [--offline]
   python -X utf8 local_llm.py ping
@@ -21,10 +21,15 @@ Standard library only. Settings are in ../config.json.
   python -X utf8 local_llm.py bench   <plan> P1.2 <variants folder> [--fixture DIR] [--runs 5]
   python -X utf8 local_llm.py report  [<plan>]
   python -X utf8 local_llm.py learn   [<plan>]
+  python -X utf8 local_llm.py mix     show [<plan>] | check <plan> | suggest <plan>
+  python -X utf8 local_llm.py mix     set LEVEL|RUN:GUIDE:SOLVE --scope user|project|plan [--dir DIR] [--reason "..."]
+  python -X utf8 local_llm.py config  list | get KEY | set KEY VALUE | unset KEY | validate [--scope user|project] [--dir DIR]
+  python -X utf8 local_llm.py agents  <plan> [--project DIR] [--remove]
 
 Exit code: 0 = ok, 1 = failed, 2 = wrong usage or setup, 3 = plan is blocked.
 """
 import argparse
+import ast
 import threading
 import fnmatch
 import hashlib
@@ -48,10 +53,16 @@ import creative
 import guard
 import kb
 import ledger
+import mix
+import settings
 
 CONFIG = Path(__file__).resolve().parent.parent / "config.json"
 TYPES = ("recall", "paraphrase", "fallback", "forbidden", "missing", "near_miss", "order", "cause_effect")
 NOT_IN_PLAN = "NOT_IN_PLAN"
+TMP_SWEPT = ("checks", "packets", "bench")  # folders in .tmp/llm that only this tool writes
+TMP_KEEP_DAYS = 7
+AGENTS_TEMPLATE = Path(__file__).resolve().parents[2] / "llm-manager" / "references" / "AGENTS.template.md"
+AGENTS_START, AGENTS_END = "<!-- local-llm-plan-kit:start -->", "<!-- local-llm-plan-kit:end -->"
 TAIL = 1500  # characters of command output kept for reports and retries
 EXAM_REASKS = 1  # extra sessions for a batch when the reply does not show that the file was read
 STRAY_BRACES = re.compile(r"[\s{}]*")
@@ -67,7 +78,8 @@ ETA_PACE_MAX = 5.0
 PING = "Packet: the status is READY. Question: what is the status?"
 WORK_MESSAGE = ("Do the task in the attached file step by step. Use short single-step tool calls and write "
                 "one brief line before each call stating what you are doing and why. Do not overthink "
-                "before acting. Do not use sleep/Start-Sleep. When done, report the result in at most 5 lines.")
+                "before acting. Where the task lets you decide, measure first and then choose. "
+                "Do not use sleep/Start-Sleep. When done, report the result in at most 5 lines.")
 
 
 class SetupError(Exception):
@@ -99,6 +111,40 @@ def write_atomic(path, text):
 
 def save_json(path, data):
     write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def tmp_dir(project, name):
+    """Return <project>/.tmp/llm/<name>. Temporary files stay in the project, where people can read them."""
+    root = Path(project).resolve()
+    base = root.joinpath(*guard.KIT_TMP)
+    folder = base / name
+    if not folder.resolve().is_relative_to(root):
+        raise SetupError(f"{base} is a link that leaves the project. Remove it")
+    folder.mkdir(parents=True, exist_ok=True)
+    ignore = base / ".gitignore"
+    if not ignore.is_file():
+        ignore.write_text("*\n", encoding="utf-8")  # also hides this file, so the user's repository stays clean
+    return folder
+
+
+def sweep_tmp(project, days=TMP_KEEP_DAYS):
+    """Delete old files of this tool. `scratch` and `private` belong to people and planners."""
+    base = Path(project).resolve().joinpath(*guard.KIT_TMP)
+    oldest = time.time() - days * 86_400
+    for name in TMP_SWEPT:
+        folder = base / name
+        if not folder.is_dir() or not folder.resolve().is_relative_to(Path(project).resolve()):
+            continue
+        for path in folder.iterdir():
+            try:
+                if path.is_symlink() or path.stat().st_mtime > oldest:
+                    continue
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink()
+            except OSError:
+                continue  # still open somewhere. The next run tries again
 
 
 # ---------- plan ----------
@@ -133,6 +179,13 @@ class Plan:
         lock = load_json(self.meta / "plan.lock.json", {})
         return Path(lock.get("project") or self.folder)
 
+    def level(self):
+        """{'level', 'target', 'reason'} from STATE.md, or None for a plan without a LEVEL line."""
+        try:
+            return mix.parse_header(self.state)
+        except ValueError as exc:
+            raise SetupError(f"STATE.md: LEVEL: {exc}") from exc
+
     def digest(self):
         """Hash what the worker relies on. Progress marks and the log are left out."""
         parts = [self.section(2), self.section(4), " ".join(task for task, _ in self.rows)]
@@ -142,6 +195,9 @@ class Plan:
         for path in files:
             if path.is_file():
                 parts.append(path.name + "\n" + path.read_text(encoding="utf-8"))
+        level = self.level()
+        if level:  # left out otherwise, so plans sealed by older versions stay valid
+            parts.append(f"LEVEL {level['level']} {mix.format_ratio(level['target'])}")
         return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
     def task_hash(self, task):
@@ -181,6 +237,9 @@ class Plan:
             for title, lines in blocks:
                 if lines:
                     out += [f"## {title}", *lines, ""]
+        role = mix.ROLES.get(check_plan.task_info(body or self.tasks[task])["style"]) if self.level() else None
+        if role:
+            out += ["## Your role in this task", role, ""]
         body = re.sub(r"<!--.*?-->", "", body or self.tasks[task], flags=re.S)
         body = check_plan.PREFLIGHT.sub("", check_plan.META.sub("", body)).strip()
         return "\n".join([*out, body]) + "\n"
@@ -455,8 +514,11 @@ def drop_session(plan, key):
 
 
 def call_model(config, model, role, message, cwd, attachment=None, limit=None, label="", session_id=None,
-               on_progress=None):
-    """Run one session (fresh by default, or resume `session_id`). `message` must be a fixed string."""
+               on_progress=None, workspace=None):
+    """Run one session (fresh by default, or resume `session_id`). `message` must be a fixed string.
+
+    The attachment is written into the .tmp folder of `workspace` (default: `cwd`) and deleted afterwards.
+    """
     exe = shutil.which("opencode.cmd") or shutil.which("opencode")
     if not exe:
         raise SetupError("opencode is not on PATH")
@@ -486,23 +548,28 @@ def call_model(config, model, role, message, cwd, attachment=None, limit=None, l
         last_printed[0], last_printed[1] = status, seconds
         print(f"[{tag}] {mname} {status}", flush=True)
 
-    with tempfile.TemporaryDirectory(prefix="local_llm_") as temp:
-        cmd = [exe, "run", "--session", session, "--model", model, "--agent", config["agents"][role],
-               "--format", "json"]
-        if not is_resume:
-            cmd += ["--archived", "--title", f"local-llm {role}"]
+    cmd = [exe, "run", "--session", session, "--model", model, "--agent", config["agents"][role], "--format", "json"]
+    if not is_resume:
+        cmd += ["--archived", "--title", f"local-llm {role}"]
+    packet = None
+    start = time.time()
+    try:
         if attachment is not None:
-            packet = Path(temp) / "packet.md"
+            packet = tmp_dir(workspace or cwd, "packets") / f"packet-{secrets.token_hex(6)}.md"
             packet.write_text(attachment, encoding="utf-8", newline="\n")
             cmd += ["--file", str(packet)]
         start = time.time()
-        try:
-            code, out, err = run_process([*cmd, message], cwd, limit, progress)
-            finished = code is not None
-        finally:  # also after Ctrl+C
-            stopped = finished or stop_session(exe, session)
-            if stopped:
-                marker.unlink(missing_ok=True)
+        code, out, err = run_process([*cmd, message], cwd, limit, progress)
+        finished = code is not None
+    finally:  # also after Ctrl+C
+        stopped = finished or stop_session(exe, session)
+        if stopped:
+            marker.unlink(missing_ok=True)
+        if packet is not None:
+            try:
+                packet.unlink(missing_ok=True)
+            except OSError:
+                pass  # still open in the stopped session. sweep_tmp removes it later
     text, tokens_in, tokens_out, errors, stamps = [], 0, 0, [], []
     for line in out.splitlines():
         try:
@@ -598,8 +665,9 @@ def parse_exam_reply(text, keys):
 def load_exam(path, plan):
     path = Path(path).resolve()
     for folder in {plan.folder, plan.project().resolve()}:
-        if path.is_relative_to(folder):
-            raise SetupError(f"move the exam out of {folder}: the worker could read the answers")
+        private = folder.joinpath(*guard.KIT_TMP, "private")
+        if path.is_relative_to(folder) and not path.is_relative_to(private):
+            raise SetupError(f"move the exam to {private}: the worker could read the answers here")
     data = load_json(path)
     questions = data.get("questions") if isinstance(data, dict) else None
     if not isinstance(questions, list) or not questions:
@@ -676,7 +744,7 @@ def exam_gap(question, got):
     return "wrong_logic"
 
 
-def ask_batch(config, model, packet, batch):
+def ask_batch(config, model, packet, batch, workspace):
     """Return (reply, asked, answers, largest input tokens, times asked again).
 
     A reply with neither code gives no proof that the model saw the file, so the batch is asked again in
@@ -686,10 +754,10 @@ def ask_batch(config, model, packet, batch):
     largest = again = 0
     while True:
         sheet, asked = exam_sheet(packet, batch)
-        # A neutral folder keeps project instructions out of the exam context.
+        # Running in a neutral folder keeps AGENTS.md of the project out of the exam. Nothing is written there.
         reply = call_model(config, model, "exam",
                            "Answer the questions in the attached file. JSON only.",
-                           tempfile.gettempdir(), sheet)
+                           tempfile.gettempdir(), sheet, workspace=workspace)
         largest = max(largest, reply["in"])
         text = reply["text"].casefold()
         saw_file = any(asked[key]["answer"] in text for key in ("start_code", "end_code"))
@@ -711,7 +779,7 @@ def run_exam(config, model, plan, questions, repeat, omit=None, quiet=False):
         for task, group in by_task.items():
             packet = plan.packet(task, omit)
             for batch in make_batches(group, config["exam"]["questions_per_call"], f"{task}-{turn}"):
-                reply, asked, answers, used, again = ask_batch(config, model, packet, batch)
+                reply, asked, answers, used, again = ask_batch(config, model, packet, batch, plan.project())
                 asked_again += again
                 wrong = []
                 pass_whys = []
@@ -778,16 +846,14 @@ def matches(expected, output):
     return " ".join(expected.split()) in lines
 
 
-def shell_command(command):
+def shell_command(command, root):
     """Run multi-line check/preflight commands fail-fast on both Windows PowerShell and POSIX sh."""
     if os.name != "nt":
         return ["sh", "-e", "-c", command]
     # The command is written as plain text, so that people and virus scanners can read what is going to run.
-    folder = Path(tempfile.gettempdir()) / "local_llm_checks"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{hashlib.sha256(command.encode('utf-8')).hexdigest()[:16]}.ps1"
+    path = tmp_dir(root, "checks") / f"{hashlib.sha256(command.encode('utf-8')).hexdigest()[:16]}.ps1"
     path.write_text(command, encoding="utf-8-sig")          # Windows PowerShell 5.1 needs the mark to read Thai
-    return ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+    return ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
             "-File", str(Path(__file__).resolve().parent / "run_check.ps1"), str(path)]
 
 
@@ -796,8 +862,8 @@ def run_check(config, plan, task, cwd=None):
     command, expected = check_plan.check_spec(plan.tasks[task])
     if not command or not expected:
         raise SetupError(f"{task}: no readable check command and expected value")
-    start = time.time()
-    code, out, err = run_process(shell_command(command), cwd or plan.project(), config["timeout_sec"]["check"])
+    start, root = time.time(), cwd or plan.project()
+    code, out, err = run_process(shell_command(command, root), root, config["timeout_sec"]["check"])
     passed = code == 0 and matches(expected, out)
     status = "timeout" if code is None else f"exit {code}"
     output = f"stdout:\n{out.strip()[-TAIL:]}\nstderr:\n{err.strip()[-TAIL:]}"
@@ -821,7 +887,7 @@ def error_id(output):
 
 def plan_files(plan):
     names = ("STATE.md", "CONTEXT.md", "BLOCKED.md", "playbook.json", "steps", ".local_llm")
-    return [plan.folder / name for name in names]
+    return [*(plan.folder / name for name in names), plan.folder.joinpath(*guard.KIT_TMP)]
 
 
 def take_snapshot(config, plan, task, root=None):
@@ -1153,6 +1219,7 @@ def log_attempt(config, plan, task, run, number, stage, result, check, **more):
              "in": run["in"], "out": run["out"], "result": result,
              "error_type": check.get("error_type", ""), "error_id": check.get("error_id", ""),
              "estimate": info["estimate"], "timing_ok": run["timing_ok"],
+             "level": (plan.level() or {}).get("level", ""),
              "error": "" if result == "pass" else check.get("output", "")[-TAIL:],
              "said": run["said"], **more}
     ledger.append(config, plan.meta, entry)
@@ -1171,10 +1238,21 @@ def guidance(config, plan, task, output, count, repeated):
     entry = book.get("tasks", {}).get(task, {})
     fixes = matching_fixes(plan, task, output)
     last = count + 1 >= config["max_attempts"]
-    if entry.get("fallback") and (repeated or last):
+    hints = check_plan.task_hints(book, task)
+    known = bool(fixes) and not repeated
+    # Hints come before the fallback, because the fallback takes the decision away from the model.
+    give_up = count > len(hints) and not known if hints else repeated or last
+    if hints and not known and not (give_up and entry.get("fallback")):
+        # One more hint after every failed attempt. The earlier ones stay, because the session is new.
+        shown = hints[:count]
+        lines = [f"- Hint {number}: {hint}" for number, hint in enumerate(shown, 1)]
+        return f"hint{len(shown)}", ("You are still the one who decides. These hints show where to look, not the answer:\n"
+                                     + "\n".join(lines) + "\nMeasure it in the real files, say in one sentence what you "
+                                     "learned, then change one thing and run the check.")
+    if entry.get("fallback") and give_up:
         return "fallback", ("Stop the first method. This replaces the numbered steps above, the allowed files and the check "
                             f"stay the same:\n{entry['fallback']}")
-    if fixes and not repeated:
+    if known:
         lines = [f"- Look at: {fix['check']}\n  Fix: {fix['fix']}" for fix in fixes]
         return "playbook", "Known problem. Fix only this, even if the steps above say otherwise:\n" + "\n".join(lines)
     allow = check_plan.task_info(plan.tasks[task])["allow"]
@@ -1185,13 +1263,41 @@ def guidance(config, plan, task, output, count, repeated):
                     "5. Run the check. In the report, say what the cause and the fix were." + limit)
 
 
+def coach_note(plan, task):
+    """Tell the planner how to help without taking the decision away. Empty for tasks without decisions."""
+    book = load_json(plan.folder / "playbook.json", {})
+    if check_plan.task_info(plan.tasks[task])["style"] not in ("params", "solve") and not check_plan.task_hints(book, task):
+        return ""
+    name = task.lower().replace(".", "_")
+    if not load_json(plan.meta / "repairs.json", {}).get(task, 0):
+        return (f"\nCoach, first repair: do not give the answer. Write tools/hints/{name}_hint.py that measures the real "
+                "data and prints what matters (counts, differences, smallest and largest value). Tell the task to run "
+                "it, and make the hints in playbook.json narrower.\n")
+    return (f"\nCoach, second repair: show how it is done on other data. Add a finished example in "
+            f"tools/hints/{name}_example.py with its own small input, explain why it works, and let the model do the "
+            "real one itself.\n")
+
+
+def param_problems(plan, task):
+    """Values that the model chose outside the limits sealed with the plan."""
+    out = []
+    for name, limits in load_json(plan.meta / "plan.lock.json", {}).get("params", {}).get(task, {}).items():
+        try:
+            source = (plan.project() / name).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            out.append(f"{name}: {exc}")
+            continue
+        out += [f"{name}: {item}" for item in check_plan.params_outside(source, limits)]
+    return out
+
+
 def preflight(config, plan, task):
     """Check the plan's assumptions with a command before any model time is spent."""
     found = check_plan.PREFLIGHT.search(plan.tasks[task])
     if not found:
         return
     command = found.group(1).strip()
-    code, out, err = run_process(shell_command(command), plan.project(), config["timeout_sec"]["check"])
+    code, out, err = run_process(shell_command(command, plan.project()), plan.project(), config["timeout_sec"]["check"])
     if code == 0:
         return
     report = f"{command}\nexit {code}\n{out.strip()[-TAIL:]}\n{err.strip()[-TAIL:]}"
@@ -1221,6 +1327,9 @@ def settle(config, plan, task, run):
     if changed:
         text = "changed or deleted files that this task may not touch:\n" + "\n".join(changed[:20])
         check = {"passed": False, "output": text, "report": text, "error_type": "forbidden_change"}
+    elif outside := param_problems(plan, task):
+        text = "the parameter file is not ready, so the check did not run:\n" + "\n".join(outside[:20])
+        check = {"passed": False, "output": text, "report": text, "error_type": "param_range", "error_id": error_id(text)}
     else:
         check = run_check(config, plan, task)
         if run.get("timeout") and not check["passed"]:
@@ -1285,7 +1394,8 @@ def settle(config, plan, task, run):
         write_atomic(plan.folder / "BLOCKED.md",
                      f"# BLOCKED {task}\n\n{history}\n\n````text\n{check['report']}\n````\n\n"
                      f"Model says (not verified): {run['said'] or '-'}\n\n"
-                     f"Planner: fix only {task}, run stress --final, seal, then unblock {task}.\n")
+                     f"Planner: fix only {task}, run stress --final, seal, then unblock {task}.\n"
+                     + ("" if changed else coach_note(plan, task)))
         start_prep(config, plan, stage="repair")
         plan.record(task, "!", "ติดปัญหา", "ดู BLOCKED.md")
         raise Blocked(f"{task} stopped after attempt {number}. See BLOCKED.md\n{check['report']}")
@@ -1322,7 +1432,8 @@ def pick_idea(config, model, plan, task, run=None, fresh=False):
     note = load_json(plan.meta / "review.json", {}).get(task, "")
     if fresh or saved.get(task, {}).get("direction") != key:
         reply = call_model(config, model, "idea", "Follow the brief in the attached file. JSON only.",
-                           tempfile.gettempdir(), creative.idea_sheet(data, config["ideas"], note))
+                           tempfile.gettempdir(), creative.idea_sheet(data, config["ideas"], note),
+                           workspace=plan.project())
         if run:
             add_reply(run, reply)
         idea, notes = creative.choose(data, parse_reply(reply["text"]))
@@ -1439,6 +1550,9 @@ def cmd_stress(config, args):
     if untested:
         print(f"WARN no questions for: {', '.join(untested)}")
     model = pick_model(config, args.model)
+    share = plan_mix(config, plan)
+    if share["problem"]:  # said before the exam, because seal would refuse after all that model time
+        print(f"WARN mix: {share['problem']}")
     digest = plan.digest()
     # Fewer rounds than configured only on request, because the result can unlock the seal.
     repeat = max(args.repeat or 0, 1 if args.quick else config["exam"]["stress_repeat"])
@@ -1512,6 +1626,13 @@ def cmd_seal(config, args):
         print("WARN ", item)
     if errors:
         return 1
+    share = plan_mix(config, plan)
+    if share["problem"]:
+        print(f"{'WARN ' if share['advisory'] else 'FAIL'} mix: {share['problem']}")
+        if not share["advisory"]:
+            print("\n".join(mix.describe(share["counts"], share["target"])))
+            print("Run `mix suggest`, or give this plan its own share: mix set ... --scope plan --reason \"...\"")
+            return 1
     digest = plan.digest()
     stress = load_json(plan.meta / "stress.json", {})
     tested = bool(stress.get("passed")) and stress.get("digest") == digest
@@ -1527,13 +1648,323 @@ def cmd_seal(config, args):
               {"digest": digest, "project": str(project), "tested": tested,
                "model": stress.get("model") if tested else None,
                "manager_model": mgr_model, "seal_count": seal_count,
+               "level": share["level"], "target": mix.format_ratio(share["target"]),
+               "params": sealed_params(plan, project),
                "at": datetime.now().isoformat(timespec="seconds")})
     print(f"SEALED {len(rows)} tasks, {'tested, rounds: ' + str(stress.get('rounds', '?')) if tested else 'NOT TESTED'}, project {project}")
     print(f"  manager {mgr_model} [{prep_entry['stage']}] | prep work {prep_entry['work_sec']:.0f}s "
           f"(probe {prep_entry['probe_sec']:.0f}s, verify {prep_entry['verify_sec']:.0f}s) | "
           f"wait {prep_entry['wait_sec']:.0f}s | KB reused {prep_entry['probes_reused']}")
+    print(f"  level {share['level']} {mix.format_ratio(share['target'])} | "
+          f"run/guide/solve {'/'.join(map(str, share['counts']))} tasks")
     if tested and stress.get("untested"):
         print(f"WARN no exam questions for: {', '.join(stress['untested'])}")
+    return 0
+
+
+# ---------- level and settings ----------
+
+def plan_mix(config, plan):
+    """Compare the styles of the plan with its target share.
+
+    `advisory` means that a problem is only a warning: the level does not enforce a workflow, the plan is too
+    small for a share, work has started (a repair must not be blocked by it), or the plan is from before 0.5.0.
+    """
+    try:
+        own, (level, target) = plan.level(), mix.resolve(config.get("mix"))
+    except ValueError as exc:
+        raise SetupError(f"mix: {exc}") from exc
+    inherited = (level, target)
+    if own:
+        level, target = own["level"], own["target"]
+    counts = mix.count(check_plan.task_info(plan.tasks[task])["style"] for task, _ in plan.rows if task in plan.tasks)
+    problem = ""
+    if own and (level, target) != inherited and not own["reason"]:
+        problem = (f"the plan uses {level} {mix.format_ratio(target)} but the settings say {inherited[0]} "
+                   f"{mix.format_ratio(inherited[1])}. Add the reason to the LEVEL line of STATE.md")
+    elif not mix.fits(counts, target):
+        problem = (f"run/guide/solve is {mix.format_ratio(mix.percent(counts))}, the target of this plan is "
+                   f"{mix.format_ratio(target)} (one task of difference per tier is fine)")
+    elif not own:
+        problem = "STATE.md has no LEVEL line, so the model is not told how much it may decide"
+    old = own is None and (plan.meta / "plan.lock.json").is_file()
+    advisory = (level in mix.ADVISORY_LEVELS or sum(counts) < mix.MIN_TASKS or old
+                or any(mark != " " for _, mark in plan.rows) or problem.startswith("STATE.md has no LEVEL"))
+    return {"level": level, "target": target, "source": "plan" if own else "settings", "counts": counts,
+            "reason": own["reason"] if own else "", "problem": problem, "advisory": advisory}
+
+
+def sealed_params(plan, project):
+    """Limits of every parameter file, kept in the lock so that the model cannot widen them in the file."""
+    out = {}
+    for task, section in plan.tasks.items():
+        info = check_plan.task_info(section)
+        if info["style"] != "params":
+            continue
+        for name in check_plan.param_files(info):
+            path = Path(project) / name
+            if path.is_file():  # an earlier task may still have to write it
+                out.setdefault(task, {})[name] = check_plan.param_limits(path.read_text(encoding="utf-8-sig"))
+    return out
+
+
+def tunable_numbers(path):
+    """Names of numbers in a helper that a person probably tuned: constants and argparse defaults."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    except (OSError, SyntaxError, ValueError):
+        return []
+
+    def is_number(node):
+        return isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
+
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and is_number(node.value):
+            names += [target.id for target in node.targets if isinstance(target, ast.Name) and target.id.isupper()]
+        elif (isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument" and node.args
+              and isinstance(node.args[0], ast.Constant)
+              and any(word.arg == "default" and is_number(word.value) for word in node.keywords)):
+            names.append(str(node.args[0].value))
+    return names
+
+
+def suggest_mix(plan, share, project):
+    """Name the tasks that are easiest to move to a tier that is short. Nothing is changed."""
+    gap = dict(zip(mix.TIERS, mix.gaps(share["counts"], share["target"])))
+    infos = {task: check_plan.task_info(plan.tasks[task]) for task, mark in plan.rows if task in plan.tasks and mark == " "}
+    open_to_ideas = {"code": 3, "transform": 3, "creative": 2, "check": 1}
+    out = []
+
+    def candidates(tier_name):
+        return [task for task, info in infos.items() if mix.tier(info["style"]) == tier_name
+                and info["risk"] != "irreversible" and task not in {line.split(":")[0] for line in out}]
+
+    def move(source, limit, score, text):
+        found = sorted(((score(task), task) for task in candidates(source)), key=lambda item: -item[0])
+        for points, task in found[:max(0, round(limit))]:
+            if points > 0:
+                out.append(f"{task}: {infos[task]['style']} -> {text(task)}")
+
+    numbers = {task: sorted({name for ref in check_plan.TOOL_REF.findall(plan.tasks[task])
+                             for name in tunable_numbers(project / ref.replace("\\", "/"))}) for task in infos}
+    if gap["run"] > 0:
+        move("run", max(gap["run"], -gap["guide"]),
+             lambda task: 2 * min(len(numbers[task]), 3) + open_to_ideas.get(infos[task]["kind"], 0),
+             lambda task: (f"params. Its script has numbers that the model can choose: {', '.join(numbers[task][:4])}"
+                           if numbers[task] else "skeleton. Leave the part that depends on the real data as TODO"))
+    if gap["solve"] < 0:
+        move("guide", -gap["solve"], lambda task: open_to_ideas.get(infos[task]["kind"], 0),
+             lambda task: "solve. Give the goal, the limits and 2-3 options, and let the check judge the result")
+    if gap["solve"] > 0:
+        move("solve", gap["solve"], lambda task: 1, lambda task: "params or steps. Choose the method, leave the values open")
+    if gap["run"] < 0:
+        move("guide", -gap["run"], lambda task: 4 if infos[task]["kind"] == "setup" else 4 - open_to_ideas.get(infos[task]["kind"], 0),
+             lambda task: "script. Finish and test the helper yourself")
+    return out
+
+
+def cmd_mix(config, args):
+    """Show, check, suggest or set how much the small model decides."""
+    if args.mix_action == "set":
+        return set_mix(config, args)
+    if not args.plan:
+        level, target = mix.resolve(config.get("mix"))
+        print(f"level {level}  target run:guide:solve {mix.format_ratio(target)}  from {config.get('mix_source', 'default')}")
+        for name, share in mix.LEVELS.items():
+            print(f"  {'*' if name == level else ' '} {name:<9} {mix.format_ratio(share)}")
+        return 0
+    plan = Plan(args.plan)
+    share = plan_mix(config, plan)
+    print(f"level {share['level']}  target run:guide:solve {mix.format_ratio(share['target'])}  from {share['source']}"
+          + (f"  reason: {share['reason']}" if share["reason"] else ""))
+    print("\n".join(mix.describe(share["counts"], share["target"])))
+    if args.mix_action == "suggest":
+        project = Path(args.project).resolve() if args.project else plan.project()
+        lines = [] if mix.fits(share["counts"], share["target"]) else suggest_mix(plan, share, project)
+        print("\n".join(lines) or "nothing to change")
+        print("These are suggestions. Do not split or merge tasks only to reach the number.")
+        return 0
+    if share["problem"]:
+        print(f"{'WARN ' if share['advisory'] else 'FAIL'} {share['problem']}")
+    else:
+        print("PASS")
+    return 1 if args.mix_action == "check" and share["problem"] and not share["advisory"] else 0
+
+
+def set_mix(config, args):
+    """Write a level or a share to the settings of the user, of the project, or to STATE.md."""
+    try:
+        if args.value in mix.LEVELS:
+            if args.level and args.level != args.value:
+                raise SetupError("give a level or a share with --level, not two levels")
+            level, target = args.value, mix.LEVELS[args.value]
+        else:
+            level, target = args.level or mix.DEFAULT_LEVEL, mix.parse_ratio(args.value)
+    except ValueError as exc:
+        raise SetupError(f"{exc}, or one of {', '.join(mix.LEVELS)}") from exc
+    if args.scope == "plan":
+        plan = Plan(args.dir or Path.cwd())
+        reason = args.reason or ""
+        if (level, target) != mix.resolve(config.get("mix")) and not reason.strip():
+            raise SetupError("this differs from the settings, so the plan needs --reason \"why\"")
+        raw = plan.state_path.read_bytes().decode("utf-8")
+        newline = "\r\n" if "\r\n" in raw else "\n"
+        try:
+            text = mix.write_header(raw.replace("\r\n", "\n"), mix.format_header(level, target, reason))
+        except ValueError as exc:
+            raise SetupError(str(exc)) from exc
+        write_atomic(plan.state_path, text.replace("\n", newline))
+        print(f"plan: {mix.format_header(level, target, reason)}\nTest and seal the plan again.")
+        return 0
+    path, data = settings_file(args.scope, args.dir)
+    target_text = "" if target == mix.LEVELS[level] else mix.format_ratio(target)
+    for name, value in (("mix.level", level), ("mix.target", target_text)):
+        data = settings.change(data, name, value, args.scope)
+    save_json(path, data)
+    print(f"{args.scope}: {level} {mix.format_ratio(target)}  ({path})")
+    return 0
+
+
+def settings_file(scope, folder=None):
+    """Return (path, content) of one settings layer."""
+    if scope == "user":
+        return CONFIG, load_json(CONFIG)
+    root = Path(folder or Path.cwd()).resolve()
+    if not root.is_dir():
+        raise SetupError(f"folder not found: {root}")
+    path = root.joinpath(*settings.PROJECT_FILE)
+    return path, load_json(path, {})
+
+
+def project_settings(args):
+    """Find the project settings for a command. Return (path, content) or (None, {})."""
+    plan, cwd = getattr(args, "plan", None), Path.cwd().resolve()
+    if getattr(args, "scope", None) == "plan":  # mix set --scope plan --dir PLAN
+        plan = args.dir or cwd
+    folders = [getattr(args, "project", None)]
+    if plan:
+        folder = Path(plan).resolve()
+        folders += [load_json(folder / ".local_llm" / "plan.lock.json", {}).get("project"), folder]
+        folders += [cwd] if folder.is_relative_to(cwd) else []
+    else:
+        folders.append(cwd)
+    for folder in filter(None, folders):
+        path = Path(folder).resolve().joinpath(*settings.PROJECT_FILE)
+        if path.is_file():
+            return path, load_json(path)
+    return None, {}
+
+
+def load_config(args):
+    """The settings that apply to this command: default, then user, then project."""
+    user = load_json(CONFIG)
+    path, project = project_settings(args)
+    try:
+        config, source = settings.combine(user, project)
+    except settings.SettingsError as exc:
+        raise SetupError(f"{path or CONFIG}: {exc}") from exc
+    config["mix_source"] = next((name for name in ("project", "user")
+                                 if name in (source["mix.level"], source["mix.target"])), "default")
+    return config
+
+
+def parse_value(text):
+    """Numbers, true/false and lists are JSON. Everything else is plain text."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def cmd_config(_, args):
+    """Show or change settings. It reads the files itself, so it can also repair a broken one."""
+    action, scope = args.config_action, args.scope
+    if action == "validate":
+        bad = 0
+        for name in (scope,) if scope else ("user", "project"):
+            path, data = settings_file(name, args.dir)
+            found = settings.problems(data, name)
+            bad += len(found)
+            print(f"{'FAIL' if found else 'PASS'} {name:<8} {path}{'' if path.is_file() else '  (no file, nothing set)'}")
+            for item in found:
+                print(f"  {item}")
+        return 1 if bad else 0
+    if action in ("list", "get"):
+        user, project = settings_file("user")[1], settings_file("project", args.dir)[1]
+        merged, source = settings.combine(user, project)
+        flat = settings.flatten(merged)
+        names = [args.key] if action == "get" else list(settings.SPEC)
+        shown = [name for name in flat if any(name == key or name.startswith(key + ".") for key in names)]
+        if not shown:
+            settings.check_key(names[0], "user")
+            print(f"{names[0]} is not set")
+            return 0
+        for name in shown:
+            spec = settings.ALL.get(name)
+            note = f"  {spec.about}{'' if spec.project else '  (user only)'}" if spec else ""
+            print(f"{name} = {json.dumps(flat[name], ensure_ascii=False)}  [{source.get(name, 'default')}]{note}")
+        return 0
+    path, data = settings_file(scope, args.dir)
+    if action == "set":
+        allowed = None
+        if scope == "project":
+            patterns = settings.combine(settings_file("user")[1])[0]["allowed_models"]
+
+            def allowed(model):
+                return any(fnmatch.fnmatchcase(model, pattern) for pattern in patterns)
+
+        data = settings.change(data, args.key, parse_value(args.value), scope, allowed)
+        settings.combine(*((data,) if scope == "user" else (settings_file("user")[1], data)))  # refuse a broken result
+    else:
+        if scope == "user" and any(args.key in (name, name.split(".")[0]) for name in settings.INSTALLER):
+            raise SetupError(f"{args.key} belongs to install.py")
+        if not settings.remove(data, args.key):
+            print(f"{args.key} was not set in {path}")
+            return 0
+    save_json(path, data)
+    print(f"{scope}: {args.key} {'= ' + args.value if action == 'set' else 'removed'}  ({path})")
+    return 0
+
+
+def cmd_agents(config, args):
+    """Add, refresh or remove the block of this kit in AGENTS.md of the project. Other text is not touched."""
+    plan = Plan(args.plan)
+    project = Path(args.project).resolve() if args.project else plan.project().resolve()
+    if not project.is_dir():
+        raise SetupError(f"project folder not found: {project}")
+    path = project / "AGENTS.md"
+    raw = path.read_bytes().decode("utf-8-sig") if path.is_file() else ""
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    text = raw.replace("\r\n", "\n")
+    starts, ends = text.count(AGENTS_START), text.count(AGENTS_END)
+    if starts != ends or starts > 1 or starts and text.index(AGENTS_START) > text.index(AGENTS_END):
+        raise SetupError(f"{path}: the markers {AGENTS_START} and {AGENTS_END} do not form one block. Repair it by hand")
+    before, after = (text.split(AGENTS_START)[0], text.split(AGENTS_END)[1]) if starts else (text, "")
+    if args.remove:
+        if not starts:
+            print(f"no block of this kit in {path}")
+            return 0
+        rest = "\n\n".join(part.strip("\n") for part in (before, after) if part.strip())
+        if rest:
+            write_atomic(path, (rest + "\n").replace("\n", newline))
+        else:
+            path.unlink()  # the file held nothing but our block
+        print(f"removed the block from {path}")
+        return 0
+    share = plan_mix(config, plan)
+    where = plan.folder.relative_to(project).as_posix() if plan.folder.is_relative_to(project) else plan.folder.as_posix()
+    block = AGENTS_TEMPLATE.read_text(encoding="utf-8").replace("\r\n", "\n").strip("\n")
+    for name, value in (("{{PLAN}}", where), ("{{LEVEL}}", f"{share['level']} {mix.format_ratio(share['target'])}"),
+                        ("{{TOOL}}", Path(__file__).resolve().as_posix())):
+        block = block.replace(name, value)
+    block = f"{AGENTS_START}\n{block}\n{AGENTS_END}"
+    if starts:
+        text = before + block + after
+    else:
+        text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + block + "\n"
+    write_atomic(path, text.replace("\n", newline))
+    print(f"{'updated' if starts else 'added'} the block in {path}")
     return 0
 
 
@@ -1699,6 +2130,9 @@ def cmd_status(config, args):
     plan = Plan(args.plan)
     count = {mark: sum(1 for _, m in plan.rows if m == mark) for mark in " x~?!"}
     print(f"passed {count['x']}  waiting for a person {count['~']}  breakdown {count['?']}  blocked {count['!']}  left {count[' ']}")
+    own = plan.level()
+    if own:
+        print(f"level: {own['level']} {mix.format_ratio(own['target'])}")
     upcoming = plan.next_task()
     print(f"next: {upcoming or 'DONE'}")
     if count[" "] > 0:
@@ -1922,6 +2356,7 @@ def cmd_work(config, args):
     if not task:
         print("ALL TASKS DONE")
         return 0
+    sweep_tmp(plan.project())
     shared_rows = ledger.read(ledger.shared_dir(config))
     initial_eta = build_eta_snapshot(config, plan, model, current_task=task, elapsed_sec=0.0,
                                      shared_rows=shared_rows, state="running")
@@ -2153,7 +2588,7 @@ def cmd_probe(config, args):
             if not args.ext and spath.suffix:
                 ext = spath.suffix.lstrip(".")
         t0 = time.time()
-        code, out, err = run_process(shell_command(args.cmd), cwd, config["timeout_sec"]["check"])
+        code, out, err = run_process(shell_command(args.cmd, cwd), cwd, config["timeout_sec"]["check"])
         elapsed = time.time() - t0
         verified = (code != 0) if args.expect_fail else (code == 0)
         combined = ((out or "") + "\n" + (err or "")).strip()[-TAIL:]
@@ -2191,7 +2626,8 @@ def cmd_probe(config, args):
 def bench_copy(config, plan, source, overlay, target):
     """A clean project without the plan, plus the files that this variant prepares."""
     ignored = {name.casefold() for name in config["ignore_dirs"]}
-    hidden = {os.path.normcase(str(path)) for path in plan_files(plan)}
+    # Without the .tmp folder, because the copy is made inside it.
+    hidden = {os.path.normcase(str(path)) for path in [*plan_files(plan), Path(source).joinpath(*guard.KIT_TMP)]}
 
     def skip(folder, names):
         return [name for name in names if name.casefold() in ignored
@@ -2202,11 +2638,27 @@ def bench_copy(config, plan, source, overlay, target):
         shutil.copytree(overlay, target, dirs_exist_ok=True)
 
 
+def isolate(root):
+    """Make the copy its own git repository.
+
+    OpenCode lets an agent edit everything inside the surrounding repository. Without this step the model could
+    reach from the copy in .tmp/llm/bench into the real project.
+    """
+    git = shutil.which("git")
+    if git:
+        env = {key: value for key, value in os.environ.items() if key not in ("GIT_DIR", "GIT_WORK_TREE")}
+        subprocess.run([git, "init", "-q", "--template=", str(root)], capture_output=True, check=False, env=env,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    if not (root / ".git").exists() and any((parent / ".git").exists() for parent in root.parents):
+        raise SetupError("bench needs git on PATH, because this project is a git repository")
+
+
 def bench_run(config, model, plan, task, body, source, overlay, verify, name, bench):
     """Run one variant once in its own copy. Return (passed, work seconds, output tokens)."""
-    with tempfile.TemporaryDirectory(prefix="llm_bench_", ignore_cleanup_errors=True) as temp:
+    with tempfile.TemporaryDirectory(prefix="b_", dir=tmp_dir(plan.project(), "bench"), ignore_cleanup_errors=True) as temp:
         root = Path(temp).resolve() / "project"
         bench_copy(config, plan, source, overlay, root)
+        isolate(root)
         before = take_snapshot(config, plan, task, root)
         run = {"id": secrets.token_hex(4), "mode": "bench", "model": model, "start": time.time(),
                "model_sec": 0.0, "work_sec": 0.0, "in": 0, "out": 0, "said": "", "timing_ok": True}
@@ -2261,7 +2713,7 @@ def cmd_bench(config, args):
     if size > config["bench"]["max_copy_mb"] * 1_000_000:
         raise SetupError(f"{source} is {size / 1e6:.0f} MB. Use --fixture with a small sample")
     for name in variants:
-        with tempfile.TemporaryDirectory(prefix="llm_bench_", ignore_cleanup_errors=True) as temp:
+        with tempfile.TemporaryDirectory(prefix="b_", dir=tmp_dir(plan.project(), "bench"), ignore_cleanup_errors=True) as temp:
             root = Path(temp).resolve() / "project"
             bench_copy(config, plan, source, folder / name, root)
             if run_check(config, plan, task, root)["passed"]:
@@ -2403,6 +2855,35 @@ def build_parser():
     bench.add_argument("--runs", type=int, choices=range(1, 21), metavar="1-20")
     add("report", cmd_report).add_argument("plan", nargs="?")
     add("learn", cmd_learn).add_argument("plan", nargs="?")
+
+    mix_sub = commands.add_parser("mix").add_subparsers(dest="mix_action", required=True)
+    for name in ("show", "check", "suggest"):
+        sub = mix_sub.add_parser(name)
+        sub.set_defaults(function=cmd_mix)
+        sub.add_argument("plan", **({"nargs": "?"} if name == "show" else {}))
+        sub.add_argument("--project", help="folder where the work happens, before the plan is sealed")
+    mset = mix_sub.add_parser("set")
+    mset.set_defaults(function=cmd_mix)
+    mset.add_argument("value", help="auto, agentic, subagent or RUN:GUIDE:SOLVE, for example 35:55:10")
+    mset.add_argument("--scope", choices=("user", "project", "plan"), required=True)
+    mset.add_argument("--level", choices=tuple(mix.LEVELS), help="rules for your own share (default: agentic)")
+    mset.add_argument("--dir", help="project or plan folder (default: current folder)")
+    mset.add_argument("--reason", help="why this plan differs from the settings")
+
+    config_sub = commands.add_parser("config").add_subparsers(dest="config_action", required=True)
+    for name in ("list", "get", "set", "unset", "validate"):
+        sub = config_sub.add_parser(name)
+        sub.set_defaults(function=cmd_config)
+        if name in ("get", "set", "unset"):
+            sub.add_argument("key", help="for example time_limit.factor")
+        if name == "set":
+            sub.add_argument("value")
+        sub.add_argument("--scope", choices=("user", "project"), required=name in ("set", "unset"))
+        sub.add_argument("--dir", help="project folder (default: current folder)")
+
+    agents = add("agents", cmd_agents, "plan")
+    agents.add_argument("--project", help="folder where the work happens, before the plan is sealed")
+    agents.add_argument("--remove", action="store_true")
     return parser
 
 
@@ -2411,14 +2892,15 @@ def main():
         stream.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args()
     try:
-        return args.function(load_json(CONFIG), args)
+        # `config` must work while a settings file is broken, because it is the way to repair it.
+        return args.function({} if args.function is cmd_config else load_config(args), args)
     except Blocked as exc:
         print(f"BLOCKED {exc}")
         return 3
     except KeyError as exc:
         print(f"ERROR config.json or plan is missing {exc}")
         return 2
-    except (SetupError, OSError, UnicodeDecodeError, re.error) as exc:
+    except (SetupError, settings.SettingsError, OSError, UnicodeDecodeError, re.error) as exc:
         print(f"ERROR {exc}")
         return 2
 

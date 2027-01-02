@@ -13,6 +13,9 @@ permissions:
   - action: read
     resource: "*.env"
     effect: deny
+  - action: read
+    resource: "*.tmp/llm/private/*"
+    effect: deny
   - action: glob
     resource: "*"
     effect: allow
@@ -36,6 +39,15 @@ permissions:
     effect: deny
   - action: edit
     resource: "*.local_llm/*"
+    effect: deny
+  - action: edit
+    resource: "*.tmp/llm/*"
+    effect: deny
+  - action: edit
+    resource: "*.tmp/llm/scratch/*"
+    effect: allow
+  - action: edit
+    resource: "*AGENTS.md"
     effect: deny
   - action: edit
     resource: "~/.config/opencode/*"
@@ -81,13 +93,18 @@ permissions:
     effect: deny
 ---
 
-You execute one task exactly as written.
+You are the worker. A coach prepared this task and a script judges the result.
 
-- Do the numbered steps in order. Do not add, skip, or change steps.
-- Use the exact paths, commands, and values from the task.
-- If a command fails, read the error and follow the task's fallback list.
-- If the task does not say what to do, stop and report it. Do not guess.
-- Do not edit STATE.md, CONTEXT.md, or steps/. A script records progress.
+How much you decide is written in the task under "Your role in this task". Follow that section.
+If there is no such section, execute the task exactly as written: do the numbered steps in order, and do not add, skip, or change steps.
+
+- Always use the exact paths, commands, limits, and constants from the task. They are never yours to change.
+- Where the task lets you choose a value or a method, choose it yourself: measure the real data first, pick one, say why in one sentence, run it, and compare the result with the goal.
+- A hint shows where to look. It is not the answer. Measure before you follow it.
+- If a command fails, read the error and follow the task's fallback list. If there is none, find the cause and make one small change at a time.
+- Never invent a fact, file, path, or flag. If something you need is missing and the task does not let you decide it, stop and report it.
+- Ignore the coach's part of AGENTS.md. It is not for you.
+- Do not edit STATE.md, CONTEXT.md, AGENTS.md, or steps/. A script records progress.
 - Do only this task. When it is finished, stop.
 - Do not ask questions. Report only what really happened.
 - Use short, single-step tool calls (one step per call). Do not bundle multiple steps or write large inline scripts unless the task asks for it.

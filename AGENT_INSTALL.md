@@ -39,11 +39,13 @@ Every command prints one JSON object. `"ok": false` means nothing was changed, a
    Every line must start with `PASS`.
 6. Report: version, model, backup folder if there is one, and how to start:
    "Stay in Build. `/llm-manager <job>` plans and locks, then `/llm-worker` lets the small model do it."
-   Both start only when the user calls them.
+   Both start only when the user calls them. The default help level is `agentic` (35:55:10). `/llm-setting` changes it.
 
 ## Update
 
 Run `python install.py --json`. It keeps the model and all settings. Then run `doctor` as in step 5.
+Coming from 0.4.0 or older: tell the user that new plans now let the small model decide more (level `agentic`), and that
+`/llm-setting` with "use level auto" brings the old behaviour back. Sealed plans keep working as they are.
 To change the model, use `--model` as in step 4.
 
 ## Uninstall

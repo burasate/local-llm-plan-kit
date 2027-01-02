@@ -1,8 +1,9 @@
 # Runs the check command of a task, statement by statement, and stops at the first one that fails.
 #
-#     powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File run_check.ps1 COMMAND_FILE
+#     powershell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File run_check.ps1 COMMAND_FILE
 #
-# COMMAND_FILE is the command of the plan as plain text, written by local_llm.py into %TEMP%\local_llm_checks.
+# COMMAND_FILE is the command of the plan as plain text, written by local_llm.py into
+# <project>\.tmp\llm\checks.
 # Exit code: the code of the program that failed, 1 for a PowerShell error, 0 when everything worked.
 param([Parameter(Mandatory = $true)][string]$CommandFile)
 

@@ -31,7 +31,7 @@ import ledger  # noqa: E402
 import local_llm as tool  # noqa: E402
 
 VERSION = (HERE / "VERSION").read_text(encoding="utf-8").strip()
-SKILLS = ("llm-manager", "llm-worker", "llm-help")
+SKILLS = ("llm-manager", "llm-worker", "llm-setting", "llm-help")
 HOME = Path("skills/llm-worker")
 CONFIG, LOCK, MANIFEST = HOME / "config.json", HOME / "agents.lock.json", HOME / "install.json"
 # Names before 0.2.0. An update moves the settings and removes the old folders.

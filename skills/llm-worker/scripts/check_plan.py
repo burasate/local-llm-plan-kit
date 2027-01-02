@@ -1,6 +1,6 @@
 """Check a STATE.md plan folder. Read-only, standard library only.
 
-Usage: python -X utf8 check_plan.py <folder containing STATE.md>
+Usage: python -X utf8 check_plan.py <folder containing STATE.md> [<project folder>]
 Exit code: 0 = no ERROR, 1 = at least one ERROR, 2 = wrong usage.
 """
 import ast
@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import creative
+import mix
 
 ROW = re.compile(r"^\|\s*\[([ x~?!])\]\s*\|\s*(P\d+\.\d+)\s*\|", re.M)
 HEAD = re.compile(r"^## (P\d+\.\d+)\b", re.M)
@@ -39,8 +40,16 @@ SESSION = re.compile(r"^(?:เซสชัน|Session|session):[ \t]*([^\n]+?)[ 
 SESSION_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
 REWIND = re.compile(r"^(?:ย้อนกลับเมื่อพลาด|on_fail_rewind):[ \t]*(P\d+\.\d+)[ \t]*$", re.M)
 ALLOW = re.compile(r"^(?:แก้ไขได้|May change):(.*)$", re.M)
+RISK = re.compile(r"^(?:ความเสี่ยง|Risk):[ \t]*(\S+)[ \t]*$", re.M)
+GOAL = re.compile(r"^(?:เป้าหมาย|Goal):[ \t]*\S", re.M)
+OPTIONS = re.compile(r"^(?:ทางเลือก|Options):[^\n]*\n+((?:[ \t]*(?:[-*]|\d+\.)[ \t]+[^\n]*\n?)+)", re.M)
+PARAM_DIR = "tools/params/"
+PARAM_RANGE = re.compile(r"(?:range|ช่วง):\s*(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)")
+PARAM_CHOICES = re.compile(r"(?:choices|ตัวเลือก):\s*([^|\n]+)")
+PARAM_HINT = re.compile(r"(?:hint|คำใบ้):\s*\S")
+MIN_HINTS = 2  # one question that points at the problem, then one narrower range
 # Lines for the planner and the ledger. The model never sees them.
-META = re.compile(r"^(?:ชนิด|Kind|รูปแบบ|Style|เวลาคาด|Estimate|เซสชัน|Session|session|ย้อนกลับเมื่อพลาด|on_fail_rewind):[^\n]*\n", re.M)
+META = re.compile(r"^(?:ชนิด|Kind|รูปแบบ|Style|เวลาคาด|Estimate|เซสชัน|Session|session|ย้อนกลับเมื่อพลาด|on_fail_rewind|ความเสี่ยง|Risk):[^\n]*\n", re.M)
 
 
 def order(task):
@@ -80,7 +89,9 @@ def task_info(section):
     """Return the kind, style, estimated seconds, session key, rewind target and allowed files of a task."""
     kind, style, estimate, session, rewind, allow = (p.search(section) for p in (KIND, STYLE, ESTIMATE, SESSION, REWIND, ALLOW))
     key, _ = parse_session(session.group(1) if session else "")
+    risk = RISK.search(section)
     return {"kind": kind.group(1) if kind else "other", "style": style.group(1) if style else "steps",
+            "risk": risk.group(1).lower() if risk else "",
             "estimate": int(estimate.group(1)) if estimate else None,
             "session": key,
             "rewind": rewind.group(1) if rewind else None,
@@ -106,6 +117,129 @@ def can_overwrite(check_patterns, producer_patterns):
     return sorted(set(overlaps))
 
 
+# ---------- tasks where the model decides ----------
+
+def param_files(info):
+    """Parameter files that a task may fill in. Patterns with a wildcard are not accepted as one."""
+    raw = [p.replace("\\", "/").strip("/") for p in info["allow"]]
+    return [p for p in raw if p.casefold().startswith(PARAM_DIR) and p.endswith(".py") and not re.search(r"[*?\[]", p)]
+
+
+def read_params(source):
+    """Return {NAME: {value, min, max, choices, hint}} of a parameter file. Nothing is executed.
+
+    Each parameter is an upper-case name with a comment on the line above:
+        # unit: px | range: 5..60 | hint: compare the noise of frames 1 and 12
+        MIN_DISTANCE = None
+    """
+    lines, out = source.splitlines(), {}
+    for node in ast.parse(source).body:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id.isupper()):
+            continue
+        number, notes = node.lineno - 2, []
+        while number >= 0 and lines[number].lstrip().startswith("#"):
+            notes.insert(0, lines[number].lstrip("# \t"))
+            number -= 1
+        note = " | ".join(notes)
+        span, choices = PARAM_RANGE.search(note), PARAM_CHOICES.search(note)
+        try:
+            value, constant = ast.literal_eval(node.value), True
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            value, constant = None, False
+        out[node.targets[0].id] = {
+            "value": value, "constant": constant,
+            "min": float(span.group(1)) if span else None, "max": float(span.group(2)) if span else None,
+            "choices": [item.strip().strip("'\"`") for item in choices.group(1).split(",") if item.strip()] if choices else [],
+            "hint": bool(PARAM_HINT.search(note))}
+    return out
+
+
+def param_limits(source):
+    """The part of a parameter file that the model may not change, in a form that fits in JSON."""
+    return {name: {key: item[key] for key in ("min", "max", "choices")}
+            for name, item in read_params(source).items() if item["min"] is not None or item["choices"]}
+
+
+def params_outside(source, limits):
+    """Mistakes in a filled parameter file, compared with the limits that were sealed."""
+    try:
+        found = read_params(source)
+    except (SyntaxError, ValueError) as exc:
+        return [f"not valid Python: {exc}"]
+    out = []
+    for name, limit in limits.items():
+        item = found.get(name)
+        if item is None:
+            out.append(f"{name} is missing")
+        elif not item["constant"]:
+            out.append(f"{name} must be a plain value, not a calculation")
+        elif item["value"] is None:
+            out.append(f"{name} is still None. Choose a value")
+        elif limit["choices"]:
+            if str(item["value"]) not in limit["choices"]:
+                out.append(f"{name} = {item['value']!r} is not one of {', '.join(limit['choices'])}")
+        elif isinstance(item["value"], bool) or not isinstance(item["value"], (int, float)):
+            out.append(f"{name} = {item['value']!r} must be a number")
+        elif not limit["min"] <= item["value"] <= limit["max"]:
+            out.append(f"{name} = {item['value']} is outside {limit['min']:g}..{limit['max']:g}")
+    return out
+
+
+def decision_problems(task, info, section, project_root, project_known, hints, started, written_earlier):
+    """Return (errors, warnings) for the styles where the model decides something."""
+    errors, warns = [], []
+    if info["risk"] == "irreversible" and info["style"] != "script":
+        errors.append(f"{task}: an irreversible task needs style 'script' with a tested script")
+    if info["style"] not in mix.STYLE_TIER:
+        warns.append(f"{task}: unknown style '{info['style']}', use one of {', '.join(mix.STYLE_TIER)}")
+    if info["style"] not in ("params", "solve"):
+        return errors, warns
+    if len(hints) < MIN_HINTS:
+        errors.append(f"{task}: style '{info['style']}' needs at least {MIN_HINTS} 'hints' in playbook.json, "
+                      "first a question, then a narrower range")
+    if info["style"] == "solve":
+        options = OPTIONS.search(section)
+        if not GOAL.search(section):
+            errors.append(f"{task}: style 'solve' needs a 'Goal:' / 'เป้าหมาย:' line")
+        if not options or len(options.group(1).strip().splitlines()) < 2:
+            errors.append(f"{task}: style 'solve' needs at least 2 items under 'Options:' / 'ทางเลือก:'")
+        return errors, warns
+    files = param_files(info)
+    if not files:
+        errors.append(f"{task}: style 'params' needs one file like `{PARAM_DIR}p1_1.py` in May change")
+    logic = [p for p in info["allow"] if p.replace("\\", "/").casefold().startswith("tools/") and
+             p.replace("\\", "/").strip("/") not in files]
+    if logic:
+        errors.append(f"{task}: style 'params' may not change the logic ({', '.join(logic)}), only {PARAM_DIR}")
+    for name in files:
+        path = project_root / name
+        if not path.is_file():
+            if not written_earlier(name):
+                (errors if project_known else warns).append(
+                    f"{task}: parameter file {name} does not exist" + ("" if project_known else " here. Give the project folder"))
+            continue
+        try:
+            params = read_params(path.read_text(encoding="utf-8-sig"))
+        except (OSError, SyntaxError, ValueError) as exc:
+            errors.append(f"{name}: cannot read the parameters: {exc}")
+            continue
+        if not params:
+            errors.append(f"{name}: no parameter like 'MIN_DISTANCE = None'")
+        for key, item in params.items():
+            if item["min"] is None and not item["choices"]:
+                errors.append(f"{name}: {key} needs a comment above it with 'range: a..b' or 'choices: a, b'")
+            elif item["min"] is not None and item["min"] >= item["max"]:
+                errors.append(f"{name}: {key} has an empty range")
+            if not item["hint"]:
+                warns.append(f"{name}: {key} has no 'hint:' in its comment")
+            if item["value"] is not None and not started:
+                warns.append(f"{name}: {key} already holds an answer. Start with None so that the model decides")
+            if re.search(rf"\b{re.escape(key)}\b`?\s*(?:=|:|คือ|is)\s*`?-?\d", "\n".join([section, *hints])):
+                warns.append(f"{task}: the text gives away the value of {key}")
+    return errors, warns
+
+
 def playbook_problems(data, tasks):
     if not isinstance(data, dict) or not isinstance(data.get("tasks", {}), dict):
         return ["must be an object with 'tasks' and 'common'"]
@@ -116,6 +250,9 @@ def playbook_problems(data, tasks):
         if not isinstance(entry, dict) or not isinstance(entry.get("fallback", ""), str):
             out.append(f"{task}: needs 'fixes' (list) and 'fallback' (text)")
             continue
+        if not isinstance(entry.get("hints", []), list) or not all(
+                isinstance(hint, str) and hint.strip() for hint in entry.get("hints", [])):
+            out.append(f"{task}: 'hints' must be a list of texts")
         groups.append((task, entry.get("fixes", [])))
     for name, fixes in groups:
         if not isinstance(fixes, list):
@@ -131,6 +268,14 @@ def playbook_problems(data, tasks):
             except re.error as exc:
                 out.append(f"{name}: pattern {fix['when']!r}: {exc}")
     return out
+
+
+def task_hints(book, task):
+    """The hints of a task, or an empty list when the playbook is missing or malformed."""
+    tasks = book.get("tasks") if isinstance(book, dict) else None
+    entry = tasks.get(task) if isinstance(tasks, dict) else None
+    hints = entry.get("hints") if isinstance(entry, dict) else None
+    return [hint for hint in hints if isinstance(hint, str) and hint.strip()] if isinstance(hints, list) else []
 
 
 def load(path, errors):
@@ -167,6 +312,14 @@ def check(folder, project=None):
 
     state = text.get(folder / "STATE.md", "")
     rows = [task for _, task in ROW.findall(state)]
+    marks = {task: mark for mark, task in ROW.findall(state)}
+    try:
+        mix.parse_header(state)
+    except ValueError as exc:
+        errors.append(f"STATE.md: LEVEL: {exc}")
+    book = {}
+    if (folder / "playbook.json").is_file():
+        book = load(folder / "playbook.json", errors)
     if not rows:
         errors.append("STATE.md: no task rows like '| [ ] | P0.1 | ...'")
     if rows != sorted(rows, key=order):
@@ -251,6 +404,13 @@ def check(folder, project=None):
                 data = load(direction, errors)
                 if data is not None:
                     errors += [f"{direction.name}: {item}" for item in creative.problems(data)]
+            more_errors, more_warns = decision_problems(
+                task, info, clean_section, project_root, has_project_tools, task_hints(book, task), marks.get(task, " ") != " ",
+                lambda name, before=earlier: any(
+                    fnmatch.fnmatchcase(name.casefold(), p.replace("\\", "/").casefold())
+                    for u in before for p in infos[u]["allow"]))
+            errors += more_errors
+            warns += more_warns
             if "ถ้าไม่ผ่าน" not in section and "If it fails" not in section:
                 warns.append(f"{task}: no fallback (ถ้าไม่ผ่าน / If it fails)")
             if info["style"] in ("steps", "skeleton"):
@@ -261,10 +421,8 @@ def check(folder, project=None):
 
     if heads != sorted(heads, key=order):
         errors.append("steps/: tasks are not in order")
-    if (folder / "playbook.json").is_file():
-        data = load(folder / "playbook.json", errors)
-        if data is not None:
-            errors += [f"playbook.json: {item}" for item in playbook_problems(data, heads)]
+    if (folder / "playbook.json").is_file() and book is not None:
+        errors += [f"playbook.json: {item}" for item in playbook_problems(book, heads)]
     for key, uses in session_uses.items():
         if len(uses) == 1:
             warns.append(f"{uses[0][0]}: session key '{key}' is used by only one task")
@@ -331,10 +489,10 @@ def check(folder, project=None):
 
 
 def main():
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_dir():
+    if len(sys.argv) not in (2, 3) or not all(Path(word).is_dir() for word in sys.argv[1:]):
         print(__doc__)
         return 2
-    rows, errors, warns = check(Path(sys.argv[1]))
+    rows, errors, warns = check(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) == 3 else None)
     for item in errors:
         print("ERROR", item)
     for item in warns:

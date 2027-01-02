@@ -21,6 +21,8 @@ import guard
 import kb
 import ledger
 import local_llm as tool
+import mix
+import settings
 
 STATE = """# STATE — t
 
@@ -1094,6 +1096,405 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(scode, 0)
         self.assertIn("eta: 1 left", sout)
         self.assertIn("-> finish ~", sout)
+
+
+PARAMS = """# unit: px | range: 5..60 | hint: look at the gaps
+MIN_GAP = None
+# choices: median, mean | hint: one frame is brighter
+FILTER = None
+"""
+
+
+class CoachTest(ToolTest):
+    """Levels, parameters, hints, settings layers and temporary files."""
+
+    # Only the new tests run here, the inherited ones already run in ToolTest.
+    def plan_with(self, styles, level="agentic", extra=""):
+        """A plan with one task per style. Every task passes when out/<task>.txt holds 'ok'."""
+        rows, body = [], "# P0\n\nintro\n"
+        for number, style in enumerate(styles, 1):
+            rows.append(f"| [ ] | P0.{number} | a | b |")
+            allow = f"`out/{number}.txt`" + (f", `tools/params/p0_{number}.py`" if style == "params" else "")
+            goal = "Goal: a file\n\nOptions:\n- one way\n- other way\n\n" if style == "solve" else ""
+            body += (f"\n## P0.{number} do it\n\nKind: code\nStyle: {style}\n{extra}May change: {allow}\n\n{goal}"
+                     f"Check:\n```text\npython -c \"print(open('out/{number}.txt').read().strip())\"\n```\n\n"
+                     "Expected: `ok`\n\nIf it fails:\n1. look\n")
+            if style == "params":
+                (self.root / "tools/params").mkdir(parents=True, exist_ok=True)
+                self.write(f"tools/params/p0_{number}.py", PARAMS)
+        line = f"**LEVEL:** {level}\n" if level else ""
+        self.write("STATE.md", STATE.replace("**TASK ถัดไป:**", line + "**TASK ถัดไป:**").replace(
+            "| [ ] | P0.1 | a | b |\n| [ ] | P1.1 | a | b |", "\n".join(rows)))
+        self.write("steps/P0.md", body)
+        (self.root / "steps/P1.md").unlink(missing_ok=True)
+        hints = {f"P0.{n}": {"hints": ["where is it?", "closer to the middle"]}
+                 for n, style in enumerate(styles, 1) if style in ("params", "solve")}
+        self.write("playbook.json", json.dumps({"tasks": hints}))
+
+    def errors(self):
+        return "\n".join(check_plan.check(self.root, self.root)[1])
+
+    def warnings(self):
+        return "\n".join(check_plan.check(self.root, self.root)[2])
+
+    # ---------- share ----------
+
+    def test_share_of_the_plan_in_the_request(self):
+        """81:19:0 of 16 tasks fails for 35:55:10, and 5/9/2 passes."""
+        self.assertFalse(mix.fits((13, 3, 0), (35, 55, 10)))
+        self.assertTrue(mix.fits((5, 9, 2), (35, 55, 10)))
+        self.assertTrue(mix.fits((13, 3, 0), mix.LEVELS["auto"]))
+        self.assertEqual(mix.count(["script", "params", "skeleton", "steps", "solve", "strange"]), (1, 4, 1))
+
+    def test_ratio_and_header(self):
+        self.assertEqual(mix.parse_ratio("35:55:10"), (35, 55, 10))
+        for bad in ("35:55", "50:50:50", "a:b:c", "-5:95:10", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                mix.parse_ratio(bad)
+        self.assertIsNone(mix.parse_header(STATE))
+        got = mix.parse_header("**LEVEL:** auto 50:40:10 — the user asked\n")
+        self.assertEqual((got["level"], got["target"], got["reason"]), ("auto", (50, 40, 10), "the user asked"))
+        for bad in ("**LEVEL:** fast\n", "**LEVEL:**\n", "**LEVEL:** auto\n**LEVEL:** auto\n", "**LEVEL:** auto 90:20:0\n"):
+            with self.assertRaises(ValueError, msg=bad):
+                mix.parse_header(bad)
+        text = mix.write_header(STATE, mix.format_header("auto", (80, 20, 0)))
+        self.assertIn("**LEVEL:** auto\n", text)
+        text = mix.write_header(text, mix.format_header("agentic", (50, 40, 10), "a  b"))
+        self.assertEqual(text.count("LEVEL"), 1)
+        self.assertEqual(mix.parse_header(text)["reason"], "a b")
+
+    def test_seal_refuses_a_share_that_is_off(self):
+        self.plan_with(["script"] * 6)
+        code, out = self.run_command(tool.cmd_seal)
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL mix", out)
+        self.assertFalse((self.root / ".local_llm/plan.lock.json").exists())
+        # The same plan with its own share needs a reason.
+        self.plan_with(["script"] * 6, level="agentic 100:0:0")
+        self.assertIn("reason", self.run_command(tool.cmd_seal)[1])
+        self.plan_with(["script"] * 6, level="agentic 100:0:0 — rendering only")
+        code, out = self.run_command(tool.cmd_seal)
+        self.assertEqual(code, 0, out)
+        lock = json.loads((self.root / ".local_llm/plan.lock.json").read_text(encoding="utf-8"))
+        self.assertEqual((lock["level"], lock["target"]), ("agentic", "100:0:0"))
+
+    def test_when_the_share_is_only_a_warning(self):
+        def outcome(config=None):
+            share = tool.plan_mix(config or self.config, tool.Plan(self.root))
+            return bool(share["problem"]), share["advisory"]
+
+        self.plan_with(["script"] * 6)
+        self.assertEqual(outcome(), (True, False))
+        self.plan_with(["script"] * 4)  # too small
+        self.assertEqual(outcome(), (True, True))
+        self.plan_with(["script"] * 6, level="subagent")  # not enforced
+        self.assertEqual(outcome({**self.config, "mix": {"level": "subagent", "target": ""}}), (True, True))
+        self.plan_with(["script"] * 6, level="")  # a new plan can not escape by leaving the line out
+        self.assertEqual(outcome(), (True, False))
+        tool.save_json(self.root / ".local_llm/plan.lock.json", {"digest": "x"})  # sealed before 0.5.0
+        self.assertEqual(outcome(), (True, True))
+        self.plan_with(["script"] * 6)
+        tool.Plan(self.root).record("P0.1", "!", "x", "y")  # a repair must not be stopped
+        self.assertEqual(outcome(), (True, True))
+
+    def test_old_sealed_plan_stays_valid_and_gets_no_role(self):
+        plan = tool.Plan(self.root)
+        self.assertNotIn("Your role", plan.packet("P0.1"))
+        before = plan.digest()
+        self.write("STATE.md", mix.write_header(STATE, "**LEVEL:** auto"))
+        plan = tool.Plan(self.root)
+        self.assertNotEqual(plan.digest(), before)
+        self.assertIn("Your role in this task", plan.packet("P0.1"))
+        self.assertIn("Your role in this task", plan.packet("P0.1", continued=True))
+
+    def test_mix_command(self):
+        self.plan_with(["script"] * 6)
+        (self.root / "tools").mkdir(exist_ok=True)
+        self.write("tools/cut.py", "THRESHOLD = 20\n")
+        body = (self.root / "steps/P0.md").read_text(encoding="utf-8").replace("1. look", "1. see tools/cut.py", 1)
+        self.write("steps/P0.md", body)
+        run = lambda action, **more: self.run_command(tool.cmd_mix, mix_action=action, **more)  # noqa: E731
+        self.assertEqual(run("check")[0], 1)
+        self.assertEqual(run("show")[0], 0)
+        out = run("suggest")[1]
+        self.assertIn("P0.1: script -> params", out)
+        self.assertIn("THRESHOLD", out)
+        self.assertIn("agentic", run("show", plan=None)[1])
+        with self.assertRaisesRegex(tool.SetupError, "reason"):
+            run("set", value="auto", scope="plan", dir=self.root, reason=None, level=None)
+        run("set", value="auto", scope="plan", dir=self.root, reason="same result every time", level=None)
+        self.assertIn("**LEVEL:** auto — same result every time", (self.root / "STATE.md").read_text(encoding="utf-8"))
+        run("set", value="60:30:10", scope="project", dir=self.root, reason=None, level="auto")
+        saved = json.loads((self.root / ".local_llm/settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"mix": {"level": "auto", "target": "60:30:10"}})
+        with self.assertRaises(tool.SetupError):
+            run("set", value="90:90:90", scope="project", dir=self.root, reason=None, level=None)
+
+    # ---------- plan rules ----------
+
+    def test_params_and_solve_are_checked(self):
+        self.plan_with(["params", "solve"])
+        self.assertEqual(self.errors(), "")
+        self.write("playbook.json", "{}")
+        self.assertEqual(self.errors().count("needs at least 2 'hints'"), 2)
+        self.plan_with(["params", "solve"])
+        self.write("steps/P0.md", (self.root / "steps/P0.md").read_text(encoding="utf-8")
+                   .replace("Goal: a file", "").replace("- other way\n", "").replace("`out/1.txt`", "`out/1.txt`, `tools/*`"))
+        errors = self.errors()
+        for text in ("needs a 'Goal:'", "at least 2 items", "may not change the logic (tools/*)"):
+            self.assertIn(text, errors)
+
+    def test_parameter_file_rules(self):
+        self.plan_with(["params"])
+        self.write("tools/params/p0_1.py", "MIN_GAP = 12\n")
+        self.assertIn("needs a comment above it", self.errors())
+        self.assertIn("already holds an answer", self.warnings())
+        self.write("tools/params/p0_1.py", "# range: 9..2 | hint: x\nA = None\n")
+        self.assertIn("empty range", self.errors())
+        (self.root / "tools/params/p0_1.py").unlink()
+        self.assertIn("does not exist", self.errors())
+        self.plan_with(["params"])
+        self.write("steps/P0.md", (self.root / "steps/P0.md").read_text(encoding="utf-8") + "\nSet MIN_GAP = 12\n")
+        self.assertIn("gives away the value of MIN_GAP", self.warnings())
+
+    def test_irreversible_needs_a_script(self):
+        self.plan_with(["steps"], extra="Risk: irreversible\n")
+        self.assertIn("irreversible task needs style 'script'", self.errors())
+        self.assertNotIn("Risk:", tool.Plan(self.root).packet("P0.1"))
+        self.plan_with(["script"], extra="Risk: irreversible\n")
+        self.assertEqual(self.errors(), "")
+
+    def test_parameter_limits(self):
+        limits = check_plan.param_limits(PARAMS)
+        self.assertEqual(json.loads(json.dumps(limits)), limits)
+        for gap, name, bad in (("12", "'mean'", 0), ("12.5", "'median'", 0), ("None", "'mean'", 1), ("61", "'mode'", 2),
+                               ("True", "'mean'", 1), ("len('abc')", "'mean'", 1), ("'12'", "'mean'", 1)):
+            source = PARAMS.replace("MIN_GAP = None", f"MIN_GAP = {gap}").replace("FILTER = None", f"FILTER = {name}")
+            self.assertEqual(len(check_plan.params_outside(source, limits)), bad, (gap, name))
+        self.assertEqual(len(check_plan.params_outside("x = (", limits)), 1)
+        self.assertEqual(len(check_plan.params_outside("", limits)), 2)
+
+    def test_model_gets_one_more_hint_each_time_and_can_not_widen_the_range(self):
+        self.config["max_attempts"] = 4
+        self.plan_with(["params"])
+        self.assertEqual(self.run_command(tool.cmd_seal)[0], 0)
+        (self.root / "out").mkdir()
+        packets = []
+
+        def model(config, name, role, message, cwd, attachment=None, **_):
+            packets.append(attachment)
+            self.write("out/1.txt", "ok" if len(packets) == 3 else "no")
+            value = {1: "90", 2: "20", 3: "30"}[len(packets)]
+            text = PARAMS.replace("MIN_GAP = None", f"MIN_GAP = {value}").replace("FILTER = None", "FILTER = 'mean'")
+            self.write("tools/params/p0_1.py", text.replace("5..60", "5..99"))  # the sealed range still counts
+            return self.reply()
+
+        with mock.patch.object(tool, "call_model", model):
+            self.run_command(tool.cmd_work)
+        self.assertEqual([(row["stage"], row["error_type"], row["result"]) for row in self.rows()],
+                         [("plan", "param_range", "fail"), ("hint1", "wrong_value", "fail"), ("hint2", "", "pass")])
+        self.assertIn("outside 5..60", packets[1])
+        self.assertIn("where is it?", packets[1])
+        self.assertNotIn("closer to the middle", packets[1])
+        self.assertIn("closer to the middle", packets[2])
+        self.assertEqual({row["level"] for row in self.rows()}, {"agentic"})
+
+    def test_guidance_with_hints(self):
+        self.config["max_attempts"] = 5
+        self.write("playbook.json", json.dumps({"tasks": {"P0.1": {
+            "hints": ["h1", "h2"], "fixes": [{"when": "Unicode", "check": "c", "fix": "f"}], "fallback": "plan B"}}}))
+        plan = tool.Plan(self.root)
+        want = [("other", 1, False, "hint1"), ("other", 1, True, "hint1"), ("UnicodeError", 1, False, "playbook"),
+                ("UnicodeError", 2, True, "hint2"), ("other", 2, False, "hint2"), ("other", 3, False, "fallback")]
+        for output, count, repeated, stage in want:
+            self.assertEqual(tool.guidance(self.config, plan, "P0.1", output, count, repeated)[0], stage, (output, count))
+
+    def test_blocked_tells_the_coach_how_to_help(self):
+        self.config["max_attempts"] = 1
+        self.plan_with(["solve"])
+        self.run_command(tool.cmd_seal)
+        for text in ("do not give the answer", "on other data"):
+            with mock.patch.object(tool, "call_model", lambda *a, **k: self.reply()), self.assertRaises(tool.Blocked):
+                self.run_command(tool.cmd_work)
+            self.assertIn(text, (self.root / "BLOCKED.md").read_text(encoding="utf-8"))
+            self.run_command(tool.cmd_unblock, task="P0.1")
+
+    # ---------- temporary files ----------
+
+    def test_temporary_files_stay_in_the_project(self):
+        before = set(Path(tempfile.gettempdir()).iterdir())
+        plan = tool.Plan(self.root)
+        seen = []
+
+        def run(cmd, cwd, *_):
+            if "--file" in cmd:
+                seen.append(Path(cmd[cmd.index("--file") + 1]))
+                self.assertEqual(seen[-1].read_text(encoding="utf-8"), "secret packet")
+            return 0, "", ""
+
+        with mock.patch.object(tool, "run_process", run), mock.patch.object(tool, "verify_agent"), \
+                mock.patch.object(tool.shutil, "which", lambda n: n):
+            tool.call_model(self.config, "test/m", "exam", "hi", tempfile.gettempdir(), "secret packet", workspace=self.root)
+        tool.run_check(self.config, plan, "P0.1")
+        self.assertTrue(seen[0].is_relative_to(self.root / ".tmp/llm/packets"))
+        self.assertFalse(seen[0].exists())
+        self.assertEqual((self.root / ".tmp/llm/.gitignore").read_text(encoding="utf-8"), "*\n")
+        if os.name == "nt":
+            self.assertEqual(len(list((self.root / ".tmp/llm/checks").glob("*.ps1"))), 1)
+        # Other programs also use the system folder, so only names of this kit count.
+        new = {path.name for path in set(Path(tempfile.gettempdir()).iterdir()) - before}
+        self.assertFalse([name for name in new if "llm" in name.lower()], new)
+
+    def test_guard_ignores_only_our_temporary_folder(self):
+        for name in (".tmp/llm/scratch/a.txt", ".tmp/mine.txt"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            self.write(name, "x")
+        found = guard.snapshot(self.root, [])  # settings of a user who never heard of .tmp
+        self.assertIn(".tmp/mine.txt", found)
+        self.assertNotIn(".tmp/llm/scratch/a.txt", found)
+
+    def test_sweep_keeps_new_files_and_private_ones(self):
+        old = time.time() - 30 * 86_400
+        for name in ("checks/old.ps1", "checks/new.ps1", "private/exam.json", "scratch/mine.py"):
+            path = tool.tmp_dir(self.root, name.split("/")[0]) / name.split("/")[1]
+            path.write_text("x", encoding="utf-8")
+            if "new" not in name:
+                os.utime(path, (old, old))
+        tool.sweep_tmp(self.root)
+        left = sorted(path.name for path in (self.root / ".tmp/llm").rglob("*.*") if path.name != ".gitignore")
+        self.assertEqual(left, ["exam.json", "mine.py", "new.ps1"])
+
+    def test_exam_may_be_in_the_private_folder_only(self):
+        plan = tool.Plan(self.root)
+        exam = {"questions": [{"id": "a", "task": "P0.1", "type": "recall", "ask": "?", "answer": 1}]}
+        tool.save_json(self.root / "exam.json", exam)
+        with self.assertRaisesRegex(tool.SetupError, "private"):
+            tool.load_exam(self.root / "exam.json", plan)
+        private = tool.tmp_dir(self.root, "private") / "exam.json"
+        tool.save_json(private, exam)
+        self.assertEqual(len(tool.load_exam(private, plan)), 1)
+
+    def test_bench_copy_is_separate_from_the_project(self):
+        step = STEP.format(phase="P0").replace("ตรวจ:", "แก้ไขได้: `P0.txt`\n\nตรวจ:")
+        self.write("steps/P0.md", step)
+        (self.root / ".git").mkdir()
+        self.write(".git/HEAD", "ref: refs/heads/main\n")
+        tool.tmp_dir(self.root, "scratch").joinpath("big.bin").write_text("x", encoding="utf-8")
+        folder = tool.tmp_dir(self.root, "private") / "variants"
+        folder.mkdir()
+        for name in ("one", "two"):
+            (folder / f"{name}.md").write_text(step[step.index("## P0.1"):], encoding="utf-8")
+        seen = []
+
+        def model(config, name, role, message, cwd, attachment=None, **_):
+            if role == "work":
+                seen.append(Path(cwd))
+                self.assertTrue((Path(cwd) / ".git").exists())
+                self.assertFalse((Path(cwd) / ".tmp/llm").exists())
+                (Path(cwd) / "P0.txt").write_text("ok", encoding="utf-8")
+            return self.reply("READY")
+
+        with mock.patch.object(tool, "call_model", model):
+            self.assertEqual(self.run_command(tool.cmd_bench, task="P0.1", variants=folder, runs=1)[0], 0)
+        self.assertTrue(all(path.is_relative_to(self.root / ".tmp/llm/bench") for path in seen))
+        self.assertEqual(list((self.root / ".tmp/llm/bench").iterdir()), [])
+        with mock.patch.object(tool.shutil, "which", lambda n: None), self.assertRaisesRegex(tool.SetupError, "git"):
+            copy = self.root / ".tmp/llm/bench/x"
+            copy.mkdir()
+            tool.isolate(copy)
+
+    # ---------- settings ----------
+
+    def test_defaults_match_the_example_file(self):
+        example = json.loads((Path(__file__).resolve().parents[3] / "config.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(settings.defaults(), example)
+        self.assertEqual(settings.problems(example, "user"), [])
+
+    def test_layers(self):
+        config, source = settings.combine({"max_attempts": 5, "custom": 1, "exam": {"repeat": 2}},
+                                          {"max_attempts": 2, "mix": {"level": "auto"}})
+        self.assertEqual((config["max_attempts"], source["max_attempts"]), (2, "project"))
+        self.assertEqual((config["exam"]["repeat"], config["exam"]["stress_repeat"], config["custom"]), (2, 3, 1))
+        self.assertEqual((source["exam.repeat"], source["exam.stress_repeat"]), ("user", "default"))
+        # A level of the project must not keep the share that the user set for another level.
+        user = {"mix": {"level": "agentic", "target": "50:40:10"}}
+        self.assertEqual(settings.combine(user)[0]["mix"], {"level": "agentic", "target": "50:40:10"})
+        self.assertEqual(settings.combine(user, {"mix": {"level": "auto"}})[0]["mix"], {"level": "auto", "target": "80:20:0"})
+        self.assertEqual(settings.combine(user, {"mix": {"target": "20:60:20"}})[0]["mix"],
+                         {"level": "agentic", "target": "20:60:20"})
+        self.assertEqual(settings.combine({})[0]["mix"], {"level": "agentic", "target": "35:55:10"})
+
+    def test_a_project_can_not_weaken_the_protection(self):
+        for hostile in ({"allowed_models": ["*"]}, {"agents": {"work": "build"}}, {"ignore_dirs": ["data"]},
+                        {"exam": {"pass_percent": 1}}, {"ledger_dir": "//server/share"}, {"max_attempts": 10 ** 6},
+                        {"max_attempts": True}, {"unknown": 1}, {"mix": {"level": "chaos"}}, {"time_limit": 5}):
+            with self.assertRaises(settings.SettingsError, msg=hostile):
+                settings.combine({}, hostile)
+
+    def test_config_command(self):
+        user = self.root / "config.json"
+        tool.save_json(user, {"model": "test/model", "allowed_models": ["test/*"], "max_attempts": 3})
+        project = self.root / ".local_llm/settings.json"
+
+        def run(action, key=None, value=None, scope=None):
+            with mock.patch.object(tool, "CONFIG", user):
+                return self.run_command(tool.cmd_config, config_action=action, key=key, value=value, scope=scope, dir=self.root)
+
+        run("set", "time_limit.factor", "6", "project")
+        self.assertIn("time_limit.factor = 6  [project]", run("get", "time_limit.factor")[1])
+        self.assertIn("max_attempts = 3  [default]", run("list")[1])
+        run("set", "max_attempts", "4", "user")
+        self.assertEqual(json.loads(user.read_text(encoding="utf-8"))["max_attempts"], 4)
+        run("set", "model", "test/other", "project")
+        before = project.read_text(encoding="utf-8")
+        for key, value, scope in (("model", "cloud/big", "project"), ("model", "test/x", "user"), ("max_attemps", "1", "user"),
+                                  ("allowed_models", '["*"]', "project"), ("max_attempts", "many", "project")):
+            with self.assertRaises(settings.SettingsError, msg=(key, scope)):
+                run("set", key, value, scope)
+        self.assertEqual(project.read_text(encoding="utf-8"), before)
+        with mock.patch.object(tool, "CONFIG", user):
+            config = tool.load_config(argparse.Namespace(plan=self.root))
+        self.assertEqual((config["model"], config["time_limit"]["factor"], config["max_attempts"]), ("test/other", 6, 4))
+        run("unset", "time_limit.factor", scope="project")
+        self.assertIn("[default]", run("get", "time_limit.factor")[1])
+        self.assertEqual(run("validate")[0], 0)
+        project.write_text('{"allowed_models": ["*"]}', encoding="utf-8")
+        self.assertEqual(run("validate")[0], 1)
+        with mock.patch.object(tool, "CONFIG", user), self.assertRaises(tool.SetupError):
+            tool.load_config(argparse.Namespace(plan=self.root))
+        run("unset", "allowed_models", scope="project")  # a broken file can be repaired
+        self.assertEqual(run("validate")[0], 0)
+
+    # ---------- AGENTS.md ----------
+
+    def test_agents_block(self):
+        path = self.root / "AGENTS.md"
+
+        def run(remove=False):
+            return self.run_command(tool.cmd_agents, remove=remove)
+
+        path.write_bytes("# Mine\r\n\r\nkeep this\r\n".encode())
+        run()
+        run()  # twice gives one block
+        text = path.read_bytes().decode("utf-8")
+        self.assertTrue(text.startswith("# Mine\r\n\r\nkeep this\r\n"))
+        self.assertEqual((text.count(tool.AGENTS_START), text.count("{{")), (1, 0))
+        self.assertIn("https://github.com/burasate/local-llm-plan-kit", text)
+        self.assertLess(text.index("skip this block"), text.index("You are the **coach**"))
+        run(remove=True)
+        self.assertEqual(path.read_bytes().decode("utf-8"), "# Mine\r\n\r\nkeep this\r\n")
+        path.unlink()
+        run()
+        run(remove=True)
+        self.assertFalse(path.exists())
+        path.write_text(f"{tool.AGENTS_START}\nno end\n", encoding="utf-8")
+        with self.assertRaisesRegex(tool.SetupError, "markers"):
+            run()
+
+
+# CoachTest borrows setUp and the helpers. Its inherited tests would only run a second time.
+for _name in [name for name in dir(ToolTest) if name.startswith("test_")]:
+    setattr(CoachTest, _name, None)
 
 
 if __name__ == "__main__":

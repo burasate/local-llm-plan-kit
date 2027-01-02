@@ -4,13 +4,15 @@ import hashlib
 import os
 from pathlib import Path
 
+KIT_TMP = (".tmp", "llm")  # temporary files of this kit, inside the project
 SMALL_HASH_LIMIT = 1_048_576  # bytes; detects same-size overwrites within one clock tick
 
 
 def snapshot(root, ignore_dirs, skip=()):
     """Return {relative path: [size, mtime_ns, optional sha1]}. `skip` holds absolute paths to leave out."""
     root = Path(root).resolve()
-    skip = {os.path.normcase(str(path)) for path in skip}
+    # Always left out, also when the settings of the user are older than this folder.
+    skip = {os.path.normcase(str(path)) for path in (*skip, root.joinpath(*KIT_TMP))}
     ignored = {name.casefold() for name in ignore_dirs}
     files = {}
     for folder, names, entries in os.walk(root):

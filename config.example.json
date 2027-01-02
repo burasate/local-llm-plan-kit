@@ -8,6 +8,10 @@
     "work": "local-worker",
     "idea": "local-idea"
   },
+  "mix": {
+    "level": "agentic",
+    "target": ""
+  },
   "timeout_sec": {
     "exam": 300,
     "check": 300,

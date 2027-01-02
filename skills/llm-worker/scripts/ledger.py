@@ -14,7 +14,7 @@ from statistics import median
 PUBLIC = ("v", "plan", "run", "task", "kind", "style", "model", "manager_model", "mode", "attempt", "stage",
           "start", "end", "sec", "work_sec", "wait_sec", "model_sec", "check_sec", "probe_sec", "verify_sec",
           "task_count", "probes_reused", "probes_recorded", "exam_rounds",
-          "in", "out", "result", "error_type", "error_id", "estimate", "timing_ok", "bench")
+          "in", "out", "result", "error_type", "error_id", "estimate", "timing_ok", "bench", "level")
 NON_WORKER_MODES = ("bench", "plan_prep")
 
 
@@ -183,7 +183,7 @@ def lessons(rows, minimum):
         first = sum(run["first_pass"] for run in group)
         if first < len(group):
             out.append(f"- {kind} on {model}: passed first time {first}/{len(group)}. "
-                       "Give more of the code, or split the task.")
+                       "Add a hint, narrow the range or split the task before you hand over finished code.")
         timed = [run for run in group if run["work"] is not None and run["timing_ok"] and run["result"] == "pass"]
         if len(timed) >= minimum:
             out.append(f"- {kind} on {model}: estimate {median(r['work'] for r in timed):.0f}s per task "

@@ -6,8 +6,9 @@ Required beforehand: {{Files from previous phases}}
 ## P{{n}}.1 {{Verb + single action}}
 
 Kind: {{setup, transform, code, check or creative}}
-Style: {{steps, skeleton or script}}
+Style: {{script, params, skeleton, steps or solve}}
 Estimate: {{seconds}}
+Risk: {{write "irreversible" when it cannot be undone (needs Style: script), otherwise delete this line}}
 Polish rounds: {{0, 1 or 2 (based on risk from learn)}}
 session: fresh
 May change: `{{path or glob}}`, `{{path}}`
@@ -60,7 +61,16 @@ It passes when exit code is 0, declared non-helper deliverables in "May change" 
 Bad example:  "Test-Path out/clip.mp4" or trusting a model-written {"status": "PASS"} JSON
 Good example: "python -X utf8 tools/verify_clip.py out/clip.mp4 --min-sec 8.0" Expected `OK`
 
-The model never sees Kind, Style, Estimate, session, or the Preflight block; the script uses them.
+Style: params   May change: `tools/params/p1_1.py` and the outputs, never the logic. "Do" says what to measure, not the value.
+Style: solve    Replace "Do" and "Run" with:
+                  Goal: {{result with a number}}
+                  Limits: {{what must not happen}}
+                  Options:
+                  - {{way 1 and when it fits}}
+                  - {{way 2 and when it fits}}
+Both need 2 or more "hints" in playbook.json. See references/coaching.md.
+
+The model never sees Kind, Style, Estimate, Risk, session, or the Preflight block; the script uses them.
 May change: `*` matches nested paths, e.g. `out/*` includes out/a/b.txt. Unapproved extra files are quarantined before Check runs.
 
 Long-running jobs: include both the background start command and a wait command that finishes within 2 minutes.

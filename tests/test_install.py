@@ -82,6 +82,46 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(json.loads(self.read("skills/llm-worker/config.json"))["max_attempts"], 5)
         self.assertTrue(self.run_install("--status")["healthy"])
 
+    def test_update_from_0_4_0_keeps_settings_and_adds_the_new_ones(self):
+        self.run_install("--model", "acme/small")
+        config = json.loads(self.read("skills/llm-worker/config.json"))
+        del config["mix"]  # 0.4.0 did not have it
+        config["time_limit"]["factor"] = 7
+        self.write("skills/llm-worker/config.json", json.dumps(config))
+        self.run_install()
+        config = json.loads(self.read("skills/llm-worker/config.json"))
+        self.assertEqual((config["mix"], config["time_limit"]["factor"]), ({"level": "agentic", "target": ""}, 7))
+
+    def test_installed_settings_tool_works(self):
+        self.install_with_own_statistics()
+        tool = str(self.target / "skills/llm-worker/scripts/local_llm.py")
+        project = self.target.parent / "work"
+        project.mkdir()
+
+        def run(*words):
+            done = subprocess.run([sys.executable, "-B", "-X", "utf8", tool, *words], capture_output=True, cwd=project, env=self.env)
+            return done.returncode, done.stdout.decode("utf-8")
+
+        self.assertEqual(run("mix", "set", "auto", "--scope", "project")[0], 0)
+        code, out = run("mix", "show")
+        self.assertEqual(code, 0)
+        self.assertIn("level auto  target run:guide:solve 80:20:0  from project", out)
+        self.assertIn('mix.level = "auto"  [project]', run("config", "list")[1])
+        self.assertEqual(run("config", "set", "allowed_models", '["*"]', "--scope", "project")[0], 2)
+        self.assertTrue(self.run_install("--status")["healthy"])
+
+    def test_readme_tells_the_real_defaults(self):
+        sys.path.insert(0, str(KIT / "skills/llm-worker/scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        sys.dont_write_bytecode = True
+        import mix
+        readme = (KIT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"**ค่าเริ่มต้น: `{mix.DEFAULT_LEVEL}` = {mix.format_ratio(mix.LEVELS[mix.DEFAULT_LEVEL])}**", readme)
+        for text in (readme, (KIT / "skills/llm-help/SKILL.md").read_text(encoding="utf-8")):
+            for name, share in mix.LEVELS.items():
+                row = next(line for line in text.splitlines() if line.startswith(f"| `{name}`"))
+                self.assertIn(mix.format_ratio(share), row)
+
     def test_change_model(self):
         self.run_install("--model", "acme/small")
         result = self.run_install("--model", "cloud/big")
@@ -139,7 +179,7 @@ class InstallTest(unittest.TestCase):
 
     def test_skills_start_only_by_hand(self):
         self.run_install("--model", "acme/small")
-        for name in ("llm-manager", "llm-worker"):
+        for name in ("llm-manager", "llm-worker", "llm-setting", "llm-help"):
             self.assertIn("opencode/autoinvoke: false", self.read(f"skills/{name}/SKILL.md"))
             self.assertIn(f"`{name}`", self.read(f"commands/{name}.md"))
         for path in (self.target / "agents").glob("*.md"):

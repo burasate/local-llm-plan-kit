@@ -6,7 +6,7 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 
 > *English: A flagship model plans, your local LLM executes, and a script verifies every task. OpenCode 2 only. To install, open this folder in OpenCode and say: "Install this repo by following AGENT_INSTALL.md".*
 
-> ⚠️ **Experimental 0.4.0** ทดสอบบน Windows กับงานจริงและ sample project แล้ว local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
+> ⚠️ **Experimental 0.5.0** ทดสอบบน Windows กับงานจริงและ sample project แล้ว local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
 
 ## 💡 Why
 
@@ -32,6 +32,8 @@ Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให
 | **ความโปร่งใสระหว่างรัน** | เห็นแค่ตอนจบหรือข้อความยาวเหยียด | Live polling แสดงชื่อโมเดล, step ปัจจุบัน, ลดบรรทัดซ้ำ และเส้นคั่นอ่านง่าย |
 | **ต้นทุนและความเร็ว** | ใช้โมเดลใหญ่ทำงานซ้ำๆ เปลือง token/cost | Flagship วางแผนครั้งเดียว แล้วให้ local LLM รันงานจริงด้วย cost ต่ำ |
 
+> *"Subagent ทั่วไป" ในตารางนี้คือการส่งงานให้ agent อื่นตรงๆ ไม่ใช่ระดับ `subagent` ของ kit ซึ่งยังมี script ตรวจผลและจำกัดไฟล์เหมือนทุกระดับ*
+>
 > *Subagent เหมาะกับงานสั้นๆ ที่โมเดลใหญ่ทำเองได้ทันที ส่วน `local-llm-plan-kit` สร้างมาเพื่อให้โมเดลเล็กทำงานหลายขั้นตอนได้แม่นยำ ตรวจสอบได้จริง และไม่หลุดลูปจนคนต้องเข้ามาแก้ขัดบ่อยๆ*
 
 ## 🚀 Quick start
@@ -81,6 +83,7 @@ python install.py --model provider/model
 |---|---|---|
 | `/llm-manager <งาน>` | flagship | แตก task → exam → seal แล้วหยุด |
 | `/llm-worker [plan folder]` | local LLM | execute plan ที่ seal แล้ว script verify ทุก task |
+| `/llm-setting [สิ่งที่อยากปรับ]` | model ที่เลือกอยู่ | ตั้งระดับการช่วยเหลือ เวลา และจำนวนรอบ ทั้งเครื่องหรือเฉพาะโฟลเดอร์ |
 | `/llm-help [คำถาม]` | model ที่เลือกอยู่ | อธิบายว่า kit นี้คืออะไรและใช้ยังไง |
 
 - **Manual only:** ถ้าไม่เรียก command session จะทำงานตามปกติ skill ไม่ auto-invoke
@@ -92,6 +95,64 @@ python install.py --model provider/model
 1. **Goal:** งานที่ต้องทำ
 2. **Definition of done:** ผลแบบไหนถือว่าเสร็จ
 3. **Constraints:** สิ่งที่ห้ามแตะ
+
+## 🎚️ ระดับการช่วยเหลือ
+
+**ค่าเริ่มต้น: `agentic` = 35:55:10** (รันของสำเร็จ : ตัดสินใจจากคำใบ้ : คิดวิธีเอง นับเป็นจำนวน task)
+
+| ระดับ | สัดส่วน | บังคับ workflow | โมเดลเล็กทำอะไร | เหมาะกับ |
+|---|---|---|---|---|
+| `auto` Full automatic | 80:20:0 | **ทุกขั้น** | รันสคริปต์ตามลำดับแล้วตรวจผล | งานซ้ำ งานเสี่ยง งานที่ต้องได้ผลเหมือนเดิม |
+| `agentic` ⭐ Agentic automation | 35:55:10 | **เฉพาะกรอบ** | ทำตามลำดับ task แต่เลือกค่าและวิธีแก้เองจากคำใบ้ | งานทั่วไป |
+| `subagent` คิดและลงมือเอง | 10:30:60 | **ไม่บังคับวิธี** | รับเป้าหมาย ข้อห้าม และเกณฑ์ตรวจ แล้ววางขั้นตอนเอง | งานสำรวจ งานแก้บั๊ก งานที่มีหลายคำตอบ |
+
+**สั่งเฉพาะงานนี้**
+
+```text
+/llm-manager ระดับ auto: รวม CSV ใน data/ เป็น report เดียว
+/llm-manager ระดับ subagent: หาสาเหตุที่ export ช้าแล้วแก้
+```
+
+**ตั้งเป็นค่าประจำ**
+
+```text
+/llm-setting โฟลเดอร์นี้ใช้ระดับ auto
+/llm-setting ตั้งสัดส่วนของฉันเป็น 50:40:10
+```
+
+- **เหมือนกันทุกระดับ:** script เป็นคนตรวจผล, แก้ได้เฉพาะไฟล์ที่อนุญาต, จำกัดจำนวนรอบ และงานที่ย้อนกลับไม่ได้ต้องใช้สคริปต์ที่ทดสอบแล้ว
+- **สัดส่วนหลุดเป้าเกิน 1 task:** `auto` และ `agentic` จะ `seal` ไม่ได้จนกว่าจะปรับแผนหรือระบุเหตุผล ส่วน `subagent` และแผนที่ต่ำกว่า 5 task แค่เตือน
+- **สิ่งที่ต้องแลก:** ยิ่งให้คิดเอง งานยิ่งช้าและพลาดรอบแรกบ่อยขึ้น
+- **คนละเรื่องกับโหมดเร็ว/เต็ม** ซึ่งคุมความเข้มของการสอบ ใช้ร่วมกันได้: `/llm-manager เต็ม ระดับ auto: <งาน>`
+- ตัวเลขของ `auto` และ `subagent` เป็นค่าตั้งต้น ยังไม่ได้วัดเปรียบเทียบกับหลาย model
+
+## 🤝 ใครเป็นใคร: playbook สำหรับคน
+
+**คุณ** เป็นเจ้าของเป้าหมาย **โมเดลใหญ่** เตรียมงานและคอยช่วย **โมเดลเล็ก** ลงมือ และ **script** ตัดสินว่าผ่านหรือไม่
+โมเดลใหญ่กับโมเดลเล็กเป็นคู่เดิมเสมอ แต่สวมบทต่างกันตามสถานการณ์:
+
+| บทบาท | ใช้เมื่อ | โมเดลใหญ่ | โมเดลเล็ก |
+|---|---|---|---|
+| **Senior / Junior** | ระดับ `auto` | เขียนและทดสอบวิธีทำให้เสร็จ | ทำตามวิธีนั้นและรายงานผลจริง |
+| **โค้ชหรือเทรนเนอร์ / ผู้ฝึกฝน** | ระดับ `agentic` ⭐ | ให้ช่วงค่าและคำใบ้ ไม่เฉลย | ลอง วัดผล แล้วปรับเอง |
+| **ผู้จัดการ / ผู้รับผิดชอบงาน** | ระดับ `subagent` | ให้เป้าหมาย ข้อห้าม และเกณฑ์เสร็จ | เลือกวิธีเองและรับผิดชอบผล |
+| **พี่ใหญ่ / น้องเล็ก** | น้องติด ทุกระดับ | ช่วยวัดให้เห็นปัญหา แล้วทำตัวอย่างด้วยข้อมูลชุดอื่น | กลับมาทำงานของตัวเองให้จบ |
+
+**คุณควรสั่งอย่างไร**
+
+| สถานการณ์ | สิ่งที่ทำ |
+|---|---|
+| งานเสี่ยง หรือต้องได้ผลเหมือนเดิม | `/llm-manager ระดับ auto: <งาน>` |
+| งานทั่วไป | `/llm-manager <งาน>` |
+| ยังไม่รู้วิธีที่ดีที่สุด | `/llm-manager ระดับ subagent: <งาน>` |
+| น้องพลาดบ่อย | ให้พี่เพิ่มคำใบ้หรือซอยงานก่อน ถ้ายังพลาด ค่อยเปลี่ยนเป็น `auto` |
+| น้องผ่านรอบแรกเกือบหมด | ให้คิดเองเพิ่ม เช่น `/llm-setting ตั้งสัดส่วนเป็น 25:55:20` |
+| งานขึ้น `[~]` | เปิดดูแล้วตัดสิน เพราะเรื่องรสนิยมเป็นของคุณ |
+| งานขึ้น `BLOCKED` | เรียก `/llm-worker` ด้วยโมเดลใหญ่ ให้พี่ช่วยน้อง |
+
+**สิ่งที่คุณไม่ควรยกให้ใคร:** กำหนดว่าแบบไหนคือเสร็จ, อนุญาตเรื่องที่ย้อนกลับไม่ได้ และตัดสินงานสร้างสรรค์
+
+> ไฟล์ที่ agent อ่านใช้คำเดียวคือ **coach / worker** เพื่อไม่ให้โมเดลเล็กสับสน `/llm-manager` เพิ่มบทบาทนี้ใน `AGENTS.md` ของโปรเจกต์ให้ โดยไม่แตะข้อความเดิมของคุณ
 
 ## 🔄 Workflow
 
@@ -115,9 +176,10 @@ REPORT    output, timing และ lessons learned
 
 เมื่อ check ไม่ผ่าน ระบบ escalate ตามลำดับ:
 
-1. **Playbook:** inject เฉพาะ fix ที่ match กับ error ถ้าไม่มี ให้ local LLM debug เอง
-2. **Fallback:** เปลี่ยนไปใช้ approach สำรอง (ถ้า plan เตรียมไว้)
-3. **Blocked:** ครบ 3 attempts แล้วหยุด ให้ flagship repair plan ไม่เกิน 2 ครั้งต่อ task
+1. **Playbook:** inject เฉพาะ fix ที่ match กับ error ที่รู้จักแล้ว เช่น encoding
+2. **คำใบ้:** รอบละ 1 ข้อ เริ่มจากคำถามชี้จุด แล้วช่วงที่แคบลง ถ้าไม่มีคำใบ้ ให้ local LLM debug เอง
+3. **Fallback:** เปลี่ยนไปใช้ approach สำรอง (ถ้า plan เตรียมไว้)
+4. **Blocked:** ครบ 3 attempts แล้วหยุด flagship ช่วยได้ 2 ครั้งต่อ task ครั้งแรกเขียนสคริปต์ที่วัดข้อมูลให้เห็นปัญหา ครั้งที่สองทำตัวอย่างด้วยข้อมูลชุดอื่น
 
 Human-in-the-loop เฉพาะเมื่อ local LLM แก้ protected file, connect model ไม่ได้ หรือ repair ครบแล้วยัง fail
 
@@ -145,7 +207,7 @@ Script log ทั้งฝั่ง Manager และ Worker ไว้ 2 ชั�
   - `ledger.jsonl` / `lessons.md`: เก็บเฉพาะตัวเลข หมวดหมู่ ชื่อโมเดล **Manager (`manager_model`)** และเวลาเตรียมของทั้งหมด (`work_sec` หักเวลารอผู้ใช้ตอบข้าม turn, แยกย่อย `probe_sec` และ `verify_sec` จากการสอบ `exam`/`stress`/`diet`/`bench`) เทียบกับอัตราผ่านรอบแรกของ Worker
   - `probes.jsonl` / `kb.md` / `snippets/<topic>/<key>.<ext>`: คลังความรู้จากการ probe และ **Shared Snippet Bank** ที่ผ่านการรันยืนยันจริง (`exit 0`), ตรวจ syntax อัตโนมัติ, แทนที่ path โปรเจกต์ด้วย `<PROJECT>`, และบล็อก secret/token ก่อนบันทึก ดึงกลับมาใช้ซ้ำได้ทันทีด้วย `probe search` และ `probe export`
 
-`learn` สรุปสถิติเพื่อช่วยเลือก `style` (`script`/`skeleton`/`steps`), ตั้ง `เวลาคาด`, วัดเวลาเตรียมของและคุณภาพการส่งงาน (`Manager -> Worker`), จับ **error ที่เกิดซ้ำบ่อย**, และแสดงหัวข้อในคลังความรู้จากการ probe ที่มีอยู่
+`learn` สรุปสถิติเพื่อช่วยเลือก `style` (`script`/`params`/`skeleton`/`steps`/`solve`), ตั้ง `เวลาคาด`, วัดเวลาเตรียมของและคุณภาพการส่งงาน (`Manager -> Worker`), จับ **error ที่เกิดซ้ำบ่อย**, และแสดงหัวข้อในคลังความรู้จากการ probe ที่มีอยู่
 
 | Metric | ความหมาย |
 |---|---|
@@ -169,7 +231,7 @@ Setup: qwen4 บน Ollama, reasoning effort `low`, งาน CSV transform
 
 Pass ทุก run แต่ sample size ยังเล็ก ตัวเลขจริงขึ้นกับ model และ hardware ของคุณ
 
-**Takeaway:** ยิ่ง local LLM ต้อง generate token น้อย งานยิ่งจบเร็ว
+**Takeaway:** ยิ่ง local LLM ต้อง generate token น้อย งานยิ่งจบเร็ว แต่ตัวเร็วที่สุดก็ไม่ได้ฝึกการตัดสินใจ เลือกจุดที่พอดีด้วยระดับการช่วยเหลือ
 
 ## 🧰 CLI reference
 
@@ -189,15 +251,30 @@ python -X utf8 local_llm.py doctor
 | `review <plan> P1.2 accept` | approve งาน creative |
 | `review <plan> P1.2 redo --note "..."` | ส่ง feedback ให้ทำใหม่ |
 | `learn` | สรุป lessons จากทุก plan |
+| `mix show [plan]` | ดูระดับที่ตั้งไว้ หรือสัดส่วนจริงของ plan |
+| `mix check <plan>` / `mix suggest <plan>` | ตรวจสัดส่วน / หา task ที่ควรปรับระดับ |
+| `mix set 35:55:10 --scope user\|project\|plan` | ตั้งสัดส่วน หรือใส่ชื่อระดับแทนตัวเลข |
+| `config list` / `config set KEY VALUE --scope user\|project` | ดูหรือเปลี่ยนค่าตั้งต่างๆ |
+| `agents <plan>` / `agents <plan> --remove` | เพิ่มหรือเอาบล็อกบทบาทใน `AGENTS.md` ออก |
 
 ดู command ทั้งหมดด้วย `--help`
 
 ## ⚙️ Configuration
 
-แก้ที่ `~/.config/opencode/skills/llm-worker/config.json` custom value ไม่หายเมื่อ update
+ใช้ `/llm-setting <สิ่งที่อยากปรับ>` ให้ agent ตั้งให้ หรือใช้ `config set` เอง ชั้นบนชนะชั้นล่าง:
+
+| ชั้น | เก็บที่ | ตั้งได้ |
+|---|---|---|
+| แผน | บรรทัด `LEVEL` ใน `STATE.md` | ระดับและสัดส่วนเท่านั้น |
+| โฟลเดอร์ | `<project>/.local_llm/settings.json` | ระดับ เวลา จำนวนรอบ งบ token และ model ที่คุณอนุญาตแล้ว |
+| ผู้ใช้ | `~/.config/opencode/skills/llm-worker/config.json` | ทุกค่า ไม่หายเมื่อ update |
+
+ระดับโฟลเดอร์ตั้ง `allowed_models`, `agents`, `ledger_dir`, `ignore_dirs` และ `exam.pass_percent` ไม่ได้ เพราะ repo ที่โหลดมาอาจใช้ลดการป้องกัน
 
 | Key | Default | ความหมาย |
 |---|---|---|
+| `mix.level` | `agentic` | ระดับการช่วยเหลือ |
+| `mix.target` | ว่าง | สัดส่วนที่ตั้งเอง ว่างคือใช้ของระดับนั้น |
 | `max_attempts` | 3 | attempts ต่อ task |
 | `max_repairs` | 2 | จำนวนครั้งที่ repair plan ได้ต่อ task |
 | `max_rewinds` | 1 | จำนวนครั้งสูงสุดที่ task `check` ย้อนกลับ (`on_fail_rewind`) ไปซ่อมต้นเหตุอัตโนมัติ |
@@ -205,6 +282,8 @@ python -X utf8 local_llm.py doctor
 | `time_limit.min_sec` | 120 | timeout ขั้นต่ำ (วินาที) |
 | `exam.stress_repeat` | 3 | จำนวน rounds ของ stress test |
 | `ideas` | 3 | จำนวน ideas ต่องาน creative |
+
+ดูทุกค่าพร้อมที่มาด้วย `config list`
 
 เปลี่ยน model ด้วย `python install.py --model provider/model` อย่าแก้ใน config ตรงๆ เพราะ agent files ต้อง sync ตาม
 
@@ -227,6 +306,8 @@ python -X utf8 local_llm.py doctor
 
 - **Sandbox ไม่สมบูรณ์:** file tools เขียนนอก project ไม่ได้ แต่ script ที่ local LLM เขียนเองยังทำได้
 - **Protected files:** detect หลังไฟล์ถูกแก้แล้ว ระบบ stop ให้ แต่ไม่ rollback
+- **ไฟล์ชั่วคราวอยู่ใน project:** ทุกอย่างอยู่ใน `<project>/.tmp/llm/` เป็นข้อความที่เปิดอ่านได้ ไม่เขียนลง `%TEMP%` เพื่อไม่ให้ดูเหมือนมัลแวร์ มี `.gitignore` ในตัว และลบไฟล์ของ kit ที่เก่ากว่า 7 วันเมื่อรัน `work` ถ้าโปรแกรมป้องกันไวรัสยังบล็อก ให้ขอผู้ดูแลระบบอนุญาต
+- **ข้อสอบ:** อยู่ใน `.tmp/llm/private/` ซึ่ง file tools ของ local LLM เปิดไม่ได้ แต่ shell command ยังเปิดได้
 - **Fail-safe permissions:** ถ้า agent file หายหรือถูกแก้ tool จะไม่เรียก model
 - **Data flow:** เนื้อหางานถูกส่งไปยัง provider ของ flagship และ model ที่คุณเลือกเป็นตัว execute
 - **Local ledger:** สถิติรวมอยู่ที่ `~/.local/share/local_llm` เก็บ metrics, task type และชื่อ model ส่วน error log อยู่ใน plan folder
@@ -254,6 +335,8 @@ python install.py --uninstall --purge  uninstall พร้อมลบ ledger �
 | `FAIL answer` | เช็กว่า model server online อยู่ |
 | `plan is not sealed` / `plan changed` | ให้ flagship re-test และ seal ใหม่ |
 | `BLOCKED` | อ่าน `BLOCKED.md` ใน plan folder |
+| `FAIL mix` ตอน `seal` | สัดส่วนหลุดเป้า รัน `mix suggest <plan>` หรือตั้งสัดส่วนของแผนพร้อมเหตุผล |
+| `bench needs git on PATH` | ติดตั้ง git เพราะ `bench` ต้องแยกสำเนาออกจาก project ที่เป็น git |
 | `a plan is running now` | รอ plan จบก่อน install หรือ uninstall |
 | `wait` สูง | bottleneck อยู่ที่ network หรือ server ไม่ใช่ plan |
 
@@ -264,11 +347,12 @@ AGENT_INSTALL.md         install guide สำหรับ agent
 install.py               install / update / uninstall
 config.example.json      default config
 agents/                  permission ของ local LLM แต่ละ role
-commands/                /llm-manager, /llm-worker และ /llm-help
+commands/                /llm-manager, /llm-worker, /llm-setting และ /llm-help
 skills/llm-manager/      planner skill + templates
 skills/llm-worker/       executor skill + CLI
+skills/llm-setting/      settings playbook
 skills/llm-help/         help skill
-examples/lab/            sample plan 4 tasks + bench variants
+examples/lab/            sample plan 8 tasks (ระดับ agentic) + bench variants
 tests/                   installer tests
 ```
 

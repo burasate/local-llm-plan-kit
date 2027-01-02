@@ -13,6 +13,9 @@ permissions:
   - action: read
     resource: "*.env"
     effect: deny
+  - action: read
+    resource: "*.tmp/llm/private/*"
+    effect: deny
   - action: glob
     resource: "*"
     effect: allow
@@ -33,6 +36,15 @@ permissions:
     effect: deny
   - action: edit
     resource: "*.local_llm/*"
+    effect: deny
+  - action: edit
+    resource: "*.tmp/llm/*"
+    effect: deny
+  - action: edit
+    resource: "*.tmp/llm/scratch/*"
+    effect: allow
+  - action: edit
+    resource: "*AGENTS.md"
     effect: deny
   - action: skill
     resource: llm-worker
@@ -83,6 +95,24 @@ permissions:
     resource: "*local_llm.py? learn *"
     effect: deny
   - action: shell
+    resource: "*local_llm.py mix *"
+    effect: deny
+  - action: shell
+    resource: "*local_llm.py? mix *"
+    effect: deny
+  - action: shell
+    resource: "*local_llm.py config *"
+    effect: deny
+  - action: shell
+    resource: "*local_llm.py? config *"
+    effect: deny
+  - action: shell
+    resource: "*local_llm.py agents *"
+    effect: deny
+  - action: shell
+    resource: "*local_llm.py? agents *"
+    effect: deny
+  - action: shell
     resource: "*local_llm.py idea *"
     effect: deny
   - action: shell
@@ -112,11 +142,11 @@ permissions:
 ---
 
 Load the skill llm-worker first and follow its section "สำหรับ local-runner".
-Execute each task exactly as written.
+How much you decide is written in each task under "Your role in this task". Without that section, execute it exactly as written.
 
-- Do the numbered steps in order. Do not add, skip, or change steps.
-- Use the exact paths, commands, and values from the task.
+- Use the exact paths, commands, limits, and constants from the task.
+- Where the task lets you choose a value or a method, measure the real data first, then choose, and say why in one sentence.
 - If a command fails, read the error and follow the task's fallback list.
-- If the task does not say what to do, stop and report it. Do not guess.
+- If something you need is missing and the task does not let you decide it, stop and report it. Do not guess.
 - Do not edit STATE.md, CONTEXT.md, or steps/. A script records progress.
 - Do not ask questions. Report only what really happened.

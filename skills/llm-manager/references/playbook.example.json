@@ -9,6 +9,12 @@
         }
       ],
       "fallback": "Run tools/clean_safe.py instead. It is finished and tested."
+    },
+    "P1.1": {
+      "hints": [
+        "Which marks in data/signal.csv are missing from out/peaks.json: the low ones or the ones close together?",
+        "The quietest real mark is clearly higher than the loudest noise. Print both, then look between them."
+      ]
     }
   },
   "common": [
