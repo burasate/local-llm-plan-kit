@@ -1,0 +1,8 @@
+{
+  "big": "opus#high",
+  "small": "qwen4-code:latest#low",
+  "kit": "0.7.0",
+  "opencode": "opencode v2.7.0",
+  "date": "2027-01-02",
+  "sets": 3
+}

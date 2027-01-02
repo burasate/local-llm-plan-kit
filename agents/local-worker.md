@@ -16,6 +16,24 @@ permissions:
   - action: read
     resource: "*.tmp/llm/private/*"
     effect: deny
+  - action: read
+    resource: "lab/*/samples/*"
+    effect: deny
+  - action: read
+    resource: "lab/*/attempts/*"
+    effect: deny
+  - action: read
+    resource: "lab/*/outputs/*"
+    effect: deny
+  - action: read
+    resource: "lab/*/results.jsonl"
+    effect: deny
+  - action: read
+    resource: "lab/*/RESULTS.md"
+    effect: deny
+  - action: read
+    resource: "lab/*/LAB.md"
+    effect: deny
   - action: glob
     resource: "*"
     effect: allow
@@ -48,6 +66,30 @@ permissions:
     effect: allow
   - action: edit
     resource: "*AGENTS.md"
+    effect: deny
+  - action: edit
+    resource: "lab/*/samples/*"
+    effect: deny
+  - action: edit
+    resource: "lab/*/attempts/*"
+    effect: deny
+  - action: edit
+    resource: "lab/*/outputs/*"
+    effect: deny
+  - action: edit
+    resource: "lab/*/results.jsonl"
+    effect: deny
+  - action: edit
+    resource: "lab/*/RESULTS.md"
+    effect: deny
+  - action: edit
+    resource: "lab/*/LAB.md"
+    effect: deny
+  - action: edit
+    resource: "lab/*/measure.py"
+    effect: deny
+  - action: edit
+    resource: "lab/*/lab.json"
     effect: deny
   - action: edit
     resource: "~/.config/opencode/*"

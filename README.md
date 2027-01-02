@@ -1,44 +1,97 @@
 # 🤖 local-llm-plan-kit
 
-**Flagship model วาง plan → local LLM execute → script verify ทุก task**
+### ให้โมเดลใหญ่สอนงานครั้งเดียว แล้วให้โมเดลเล็กในเครื่องทำซ้ำเองได้ทุกสัปดาห์
 
-Skills + CLI toolkit สำหรับ [OpenCode 2](https://opencode.ai) ให้ Claude, GPT หรือ Gemini ทำ task breakdown แล้ว handoff ให้ local LLM ของคุณรันทีละ task แบบ context น้อยที่สุด
+โมเดลใหญ่ (Claude, GPT, Gemini) เรียนรู้วิธีทำงานของคุณ สร้างเครื่องมือกับแผนให้ แล้วโมเดลเล็กในเครื่องรับไปทำต่อ โดยมี **script ตรวจทุกขั้น** ไม่ใช่เชื่อคำว่า "เสร็จแล้ว" ของโมเดล
 
-> *English: A flagship model plans, your local LLM executes, and a script verifies every task. OpenCode 2 only. To install, open this folder in OpenCode and say: "Install this repo by following AGENT_INSTALL.md".*
+ใช้กับ [OpenCode 2](https://opencode.ai) · ไม่ผูกกับโมเดลใด · [MIT](LICENSE)
 
-> ⚠️ **Experimental 0.5.0** ทดสอบบน Windows กับงานจริงและ sample project แล้ว local LLM รัน shell command บนเครื่องได้จริง ควร backup หรือ commit งานก่อนใช้
+> *English: A flagship model learns your workflow once and hands your local LLM a tested plan and tools. A script verifies every task. OpenCode 2 only. To install, open this folder in OpenCode and say: "Install this repo by following AGENT_INSTALL.md".*
 
-## 💡 Why
+**[ผลทดสอบ](#-ผลทดสอบจริง)** · **[เหมาะกับใคร](#-ควรใช้เมื่อไร)** · **[เริ่มใช้](#-เริ่มใช้)** · **[สอน workflow](#-สอน-workflow-ของคุณ)** · **[ระดับการช่วยเหลือ](#%EF%B8%8F-ระดับการช่วยเหลือ)** · **[คู่มือสำหรับคน](#-ใครเป็นใคร)**
 
-| Pain point ของ local LLM | วิธีที่ kit นี้ใช้ |
+## 📊 ผลทดสอบจริง
+
+งานเดียวกัน 5 รอบ ข้อมูลไม่ซ้ำกัน: รวมรายงานจากหลายไฟล์เป็นยอดต่อคน ทั้งชื่อพิมพ์ไม่เหมือนกัน ไฟล์ไทยคนละ encoding และหน่วยปนกัน ตัวตรวจลับเทียบเฉลยที่สร้างไว้ก่อน
+
+| | รอบ 1 | รอบ 2 | รอบ 3–5 |
+|---|---|---|---|
+| **A** | โมเดลใหญ่ทำ | โมเดลใหญ่ทำ | โมเดลใหญ่ทำ |
+| **B** | โมเดลใหญ่เรียนรู้และทำ | โมเดลใหญ่วางแผนและช่วย โมเดลเล็กทำ | **โมเดลเล็กทำเอง ไม่เรียกโมเดลใหญ่** |
+
+<!-- benchmark:start (made by examples/benchmark/report.py) -->
+
+![กราฟผล benchmark](examples/benchmark/chart.svg)
+
+| รวม 5 รอบ | A: โมเดลใหญ่ทำเอง | B: พี่สอนน้อง |
+|---|---:|---:|
+| **ผลถูกต้องทั้งไฟล์** | 15/15 | 15/15 |
+| **Token โมเดลใหญ่ รวม** | 444K (441K–559K) | 1.75M (1.65M–2.85M) |
+| ├ input (ใหม่ + เขียน cache) | 53K (48K–56K) | 208K (184K–216K) |
+| ├ input (อ่าน cache) | 378K (371K–483K) | 1.52M (1.40M–2.57M) |
+| └ output | 18K (18K–21K) | 51K (47K–59K) |
+| **Token โมเดลใหญ่ เฉพาะรอบ 3–5** | 264K (245K–402K) | 0 |
+| **ค่าใช้จ่ายโมเดลใหญ่** ¹ | 192K (187K–223K) | 653K (619K–822K) |
+| **Token โมเดลเล็ก รวม** (ในเครื่อง) | 0 | 364K (339K–551K) |
+| ├ input (รวม cache) | 0 | 352K (331K–533K) |
+| └ output | 0 | 13K (8K–19K) |
+| **เวลารวม** | 3:06 (2:52–3:23) | 14:44 (11:19–16:04) |
+| **เวลาเฉพาะรอบ 3–5** | 1:46 (1:41–2:12) | 1:02 (1:01–1:45) |
+
+<sub>ค่ากลางจาก 3 ชุด (ต่ำสุด–สูงสุด) · opus#high กับ qwen4-code:latest#low · 2027-01-02 · kit 0.7.0 · ¹ คิดเป็น input token ใหม่ ตามอัตราส่วนราคา: เขียน cache ×1.25, อ่าน cache ×0.1, output ×5</sub>
+
+- **Token โมเดลใหญ่ใน 5 รอบ:** B ใช้ 3.8 (3.1–6.4) เท่าของ A · คุ้มทุนราวรอบที่ **19 (16–33)**
+- **ค่าใช้จ่าย โมเดลใหญ่ใน 5 รอบ:** B ใช้ 3.4 (2.8–4.4) เท่าของ A · คุ้มทุนราวรอบที่ **17 (14–23)**
+- **ความเร็วรอบ 3–5:** โมเดลเล็กที่มีแผนเร็วเป็น 1.6 (1.0–2.1) เท่าของโมเดลใหญ่ทำเอง
+
+**โมเดลเล็กตัวเดิม ข้อมูลเดียวกัน ต่างกันที่มีแผนกับเครื่องมือหรือไม่**
+
+| ชุด/รอบ | โมเดลเล็กลำพัง | โมเดลเล็ก + แผน + เครื่องมือ | ต่างกัน | Token โมเดลเล็ก |
+|---|---|---|---:|---:|
+| 1/3 | 30:19 หมดเวลา ❌ | 0:17 ✅ | ≥ 108 เท่า | 19.1M → 31K |
+| 1/4 | 2:16 ✅ | 0:18 ✅ | 7.6 เท่า | 108K → 31K |
+
+<sub>โมเดลเล็กลำพังวัดได้ 4 รอบจาก 1 ชุด ถูก 3/4 จึงเป็นสัญญาณเบื้องต้น ไม่ใช่ค่าเฉลี่ย · หมดเวลาที่ 30 นาที</sub>
+
+<!-- benchmark:end -->
+
+**สรุปตรงๆ:** ค่าสอนแพงกว่าการให้โมเดลใหญ่ทำเองไม่กี่รอบ สิ่งที่ได้คืนคือรอบต่อๆ ไปที่ไม่ใช้โมเดลใหญ่เลย และผลยังถูกเท่ากัน ค่าใช้จ่ายส่วนใหญ่อยู่ที่รอบ 2 คือเขียนแผน สอบ และซ้อม
+
+[ผลแยกรอบ รอบที่ไม่นับ และข้อจำกัด](examples/benchmark/RESULTS.md) · [ผลดิบ](examples/benchmark/results/results.jsonl) · รันเอง: `python examples/benchmark/run.py <โฟลเดอร์ว่าง>` (ใช้โควตาโมเดลใหญ่หลายล้าน token)
+
+## 🎯 ควรใช้เมื่อไร
+
+| ✅ เหมาะ | ❌ ให้โมเดลใหญ่ทำเองดีกว่า |
 |---|---|
-| หลุดโฟกัสเมื่อ context ใหญ่ | 🔁 ค่าเริ่มต้น `session: fresh` และต่อ session เดิมได้ด้วย `session: continue <key>` (auto-reset เมื่อ fail/timeout หรือ context เกินงบ) |
-| เคลมว่า done ทั้งที่ยังไม่เสร็จ | ✅ script รัน check command และอัปเดต state เอง |
-| Hallucinate เมื่อข้อมูลไม่พอ | 🧠 ต้องผ่าน exam ก่อน รวมข้อ `NOT_IN_PLAN`, `cause_effect` และให้ตอบเหตุผลสั้นๆ (`why`) |
-| ติด error loop / เหตุผลบิดเบือน | 🧩 มี playbook, fallback, retry limit และสถานะ `[?]` `BREAKDOWN` เพื่อแตกงานย่อย |
-| Overthinking | ⏱️ มี timeout ต่อ task, live polling ดูสถานะสด และ interrupt session ถึงฝั่ง server |
+| งานเดิมที่มีข้อมูลใหม่มาเรื่อยๆ หลายสิบรอบ | งานครั้งเดียวหรือไม่กี่รอบ |
+| อยากให้งานประจำรันในเครื่อง ไม่กินโควตา | ต้องการผลเร็วที่สุดในวันนี้ |
+| ตรวจผลด้วย script ได้ว่าถูกหรือผิด | ผลเป็นเรื่องรสนิยมล้วนๆ |
+| โมเดลเล็กทำเองแล้วหลุดหรือวนลูป | ไม่มีโมเดลในเครื่องที่ใช้ tool ได้ |
 
-> 📺 **Live status ของน้อง (`work`):** `🚀` เริ่ม task · `📅`/`⏱️` ETA เสร็จกี่โมง (อัปเดตทุก 15 วิและทุกครั้งที่ task จบ/retry/rewind พร้อม log ลง `.local_llm/eta.json` และ `eta.log`) · `⏳` รอตอบ · `⌛` ยังค้างอยู่ที่ step เดิม · `💬` กำลังตอบ · `🔧` กำลังเรียก tool · `📊` สรุป token/เวลา · `✅` ผ่าน · `❌` ไม่ผ่าน
+ขั้นวางแผนส่งเนื้อหางานให้ provider ของโมเดลใหญ่ ถ้าข้อมูลห้ามออกนอกเครื่อง ให้สอนด้วยข้อมูลตัวอย่าง
 
-## ⚖️ Subagent ทั่วไป vs local-llm-plan-kit
+## 🔄 ทำงานอย่างไร
 
-| ประเด็น | 🔀 Subagent ทั่วไป | 🤖 local-llm-plan-kit |
-|---|---|---|
-| **การวางแผนและตรวจความเข้าใจ** | สั่งแล้วลงมือเลย ไม่มีด่านทดสอบว่าเข้าใจโจทย์จริง | Flagship แตก task + สอบ `exam` (`cause_effect` + `why`) + `seal` ด้วย hash ก่อนเริ่ม |
-| **เกณฑ์คำว่า "เสร็จ"** | เชื่อคำรายงานของโมเดลเอง | Script รัน check command และอัปเดต `STATE.md` เอง |
-| **การคุมบริบท (Context)** | Context โตไปเรื่อยๆ เสี่ยงหลุดโฟกัส | ส่งเฉพาะ task packet เลือกได้ทั้ง `session: fresh` และ `session: continue <key>` พร้อม auto-reset เมื่อเกินงบ |
-| **ความปลอดภัย** | อาศัยคำสั่งใน prompt เป็นหลัก | จำกัดสิทธิ์ใน agent file, ห้าม `sleep`/`Start-Sleep`, กักไฟล์นอก `May change` เข้า `.local_llm/quarantine/`, ดัก `stale_output` และตรวจ `forbidden_change` |
-| **เมื่อพลาดหรือเหตุผลบิดเบือน** | มักวนแก้ลูปเดิมหรือให้คนเข้ามาแก้ขัด | Playbook → Fallback → `on_fail_rewind` (ย้อนซ่อมต้นเหตุทั้งช่วง) → `[?]` `BREAKDOWN` → `BLOCKED` |
-| **ความโปร่งใสระหว่างรัน** | เห็นแค่ตอนจบหรือข้อความยาวเหยียด | Live polling แสดงชื่อโมเดล, step ปัจจุบัน, ลดบรรทัดซ้ำ และเส้นคั่นอ่านง่าย |
-| **ต้นทุนและความเร็ว** | ใช้โมเดลใหญ่ทำงานซ้ำๆ เปลือง token/cost | Flagship วางแผนครั้งเดียว แล้วให้ local LLM รันงานจริงด้วย cost ต่ำ |
+```mermaid
+flowchart LR
+  A["<b>1. เรียนรู้</b><br/>โมเดลใหญ่<br/>ลอง วัด เทียบ ใน ./lab"] --> B["<b>2. ส่งต่อ</b><br/>โมเดลใหญ่วางแผน<br/>โมเดลเล็กสอบผ่าน แล้วล็อกแผน"]
+  B --> C["<b>3. ทำ</b><br/>โมเดลเล็กทำทีละ task"]
+  C <--> D{"script ตรวจ"}
+  D -- "ข้อมูลชุดใหม่ (repeat)" --> C
+  D -- "ติดจริงๆ" --> B
+```
 
-> *"Subagent ทั่วไป" ในตารางนี้คือการส่งงานให้ agent อื่นตรงๆ ไม่ใช่ระดับ `subagent` ของ kit ซึ่งยังมี script ตรวจผลและจำกัดไฟล์เหมือนทุกระดับ*
->
-> *Subagent เหมาะกับงานสั้นๆ ที่โมเดลใหญ่ทำเองได้ทันที ส่วน `local-llm-plan-kit` สร้างมาเพื่อให้โมเดลเล็กทำงานหลายขั้นตอนได้แม่นยำ ตรวจสอบได้จริง และไม่หลุดลูปจนคนต้องเข้ามาแก้ขัดบ่อยๆ*
+| ปัญหาของโมเดลเล็ก | วิธีที่ kit นี้ใช้ |
+|---|---|
+| หลุดโฟกัสเมื่อข้อความยาว | ส่งให้ทีละ task เฉพาะข้อมูลที่ต้องใช้ |
+| บอกว่าเสร็จทั้งที่ยังไม่เสร็จ | script รันคำสั่งตรวจและอัปเดตสถานะเอง |
+| เดาเมื่อข้อมูลไม่พอ | ต้องสอบผ่านก่อนเริ่ม รวมข้อที่คำตอบคือ "แผนไม่ได้บอก" |
+| วนแก้แบบเดิม | จำกัดจำนวนครั้งและเวลา ให้คำใบ้ทีละข้อ แล้วหยุดเรียกโมเดลใหญ่ |
+| แก้ไฟล์ที่ไม่เกี่ยว | แก้ได้เฉพาะไฟล์ที่แผนอนุญาต ไฟล์เกินถูกกักไว้ |
 
-## 🚀 Quick start
+## 🚀 เริ่มใช้
 
-### 1. Install
+### 1. ติดตั้ง
 
 **Requirements:** OpenCode 2, Python 3.10+ และ local model ที่ connect กับ OpenCode แล้ว
 
@@ -60,41 +113,82 @@ python install.py --model provider/model
 
 </details>
 
-### 2. Prompt
+### 2. สั่งงาน
 
-> 💡 **ลำดับที่แนะนำสำหรับงานใหญ่/ซับซ้อน:**
-> 1. **Probe ก่อน:** สำรวจเครื่องมือ, path, เวอร์ชัน, ข้อมูลนำเข้า และข้อจำกัดจริงให้ครบ
-> 2. **วางกรอบใน Plan mode:** ตกลงเป้าหมาย, ผลลัพธ์ที่ถือว่าเสร็จ และวิธีแบ่ง phase ให้ชัด
-> 3. **สลับเป็น Build mode แล้วเรียก `/llm-manager`:** ให้สร้างแผน, เตรียม `tools/`, สอบ `exam` และ `seal` จากนั้นค่อยเรียก `/llm-worker`
-
-> 🪟 **วิธีใช้งานที่แนะนำ (เปิด OpenCode 2 หน้าต่าง):**
-> 1. **สร้างโฟลเดอร์งาน** แล้วเปิด OpenCode ในโฟลเดอร์นั้น **2 หน้าต่าง**
-> 2. **หน้าต่างที่ 1 (Manager):** เลือกโมเดลใดก็ได้ *(แนะนำ flagship เช่น Claude, GPT หรือ Gemini 4)* แล้วสั่ง `/llm-manager` เพื่อวางแผนตารางงานทั้งหมด, เตรียม `tools/`, สอบ `exam` และ `seal` ให้เสร็จ
-> 3. **หน้าต่างที่ 2 (Worker):** พอแผนล็อกเรียบร้อยแล้ว ให้สั่ง `/llm-worker` เพื่อรันงานตามแผนจนจบ (แยกหน้าต่างกันทำให้ดู log สดได้สะดวกและไม่ปน context กัน)
-
-เปิด project ของคุณใน Build mode เลือก flagship model แล้วเรียกตามลำดับ:
+เปิดโปรเจกต์ใน Build mode เลือกโมเดลใหญ่ แล้วพิมพ์:
 
 ```text
 /llm-manager merge ไฟล์ CSV ใน data/ เป็น report เดียว ห้ามแก้ source file
 /llm-worker
 ```
 
-| Command | ใครทำ | หน้าที่ |
+| คำสั่ง | ใครทำ | หน้าที่ |
 |---|---|---|
-| `/llm-manager <งาน>` | flagship | แตก task → exam → seal แล้วหยุด |
-| `/llm-worker [plan folder]` | local LLM | execute plan ที่ seal แล้ว script verify ทุก task |
-| `/llm-setting [สิ่งที่อยากปรับ]` | model ที่เลือกอยู่ | ตั้งระดับการช่วยเหลือ เวลา และจำนวนรอบ ทั้งเครื่องหรือเฉพาะโฟลเดอร์ |
-| `/llm-help [คำถาม]` | model ที่เลือกอยู่ | อธิบายว่า kit นี้คืออะไรและใช้ยังไง |
+| `/llm-manager <งาน>` | โมเดลใหญ่ | วางแผน สอบ ล็อก แล้วหยุด |
+| `/llm-manager แล้วรันเลย: <งาน>` | โมเดลใหญ่ → เล็ก | ทำรวดเดียวจนจบ |
+| `/llm-manager เรียนรู้: <วิธีที่ทำอยู่>` | โมเดลใหญ่ | ลองใน lab แล้วเก็บวิธีที่ดีที่สุดเป็นเครื่องมือ |
+| `/llm-worker [โฟลเดอร์แผน]` | โมเดลเล็ก | ทำตามแผนที่ล็อกแล้ว |
+| `/llm-worker ทำซ้ำกับข้อมูลชุดใหม่` | โมเดลเล็ก | เปิดแผนเดิมอีกครั้ง ไม่ต้องวางแผนหรือสอบใหม่ |
+| `/llm-setting [สิ่งที่อยากปรับ]` | โมเดลที่เลือกอยู่ | ตั้งระดับ เวลา และจำนวนรอบ |
+| `/llm-help [คำถาม]` | โมเดลที่เลือกอยู่ | ถามวิธีใช้ |
 
-- **Manual only:** ถ้าไม่เรียก command session จะทำงานตามปกติ skill ไม่ auto-invoke
-- **รวดเดียวจบ:** `/llm-manager แล้วรันเลย: <งาน>`
-- **งานสำคัญ:** `/llm-manager เต็ม: <งาน>` ใช้ stress test ครบทุก round ส่วน default เป็น quick mode ที่ exam รอบเดียว
+บอก 3 อย่างนี้จะแทบไม่ถูกถามกลับ: **เป้าหมาย**, **แบบไหนคือเสร็จ** และ **สิ่งที่ห้ามแตะ** ถ้าไม่เรียกคำสั่งเหล่านี้ OpenCode จะทำงานตามปกติ
 
-ใส่ 3 อย่างนี้ใน prompt จะแทบไม่ถูกถามกลับ:
+> ⚠️ **รุ่นทดลอง 0.7.0** ทดสอบบน Windows เท่านั้น โมเดลเล็กรันคำสั่งบนเครื่องได้จริง ควร commit หรือสำรองงานก่อนใช้
 
-1. **Goal:** งานที่ต้องทำ
-2. **Definition of done:** ผลแบบไหนถือว่าเสร็จ
-3. **Constraints:** สิ่งที่ห้ามแตะ
+<details>
+<summary><b>งานใหญ่: เปิด 2 หน้าต่าง และอ่านสถานะสด</b></summary>
+
+> 🪟 **วิธีใช้งานที่แนะนำ (เปิด OpenCode 2 หน้าต่าง):**
+> 1. **สร้างโฟลเดอร์งาน** แล้วเปิด OpenCode ในโฟลเดอร์นั้น **2 หน้าต่าง**
+> 2. **หน้าต่างที่ 1 (Manager):** เลือกโมเดลใดก็ได้ *(แนะนำ flagship เช่น Claude, GPT หรือ Gemini 4)* แล้วสั่ง `/llm-manager` เพื่อวางแผนตารางงานทั้งหมด, เตรียม `tools/`, สอบ `exam` และ `seal` ให้เสร็จ
+> 3. **หน้าต่างที่ 2 (Worker):** พอแผนล็อกเรียบร้อยแล้ว ให้สั่ง `/llm-worker` เพื่อรันงานตามแผนจนจบ (แยกหน้าต่างกันทำให้ดู log สดได้สะดวกและไม่ปน context กัน)
+
+งานสำคัญใช้ `/llm-manager เต็ม: <งาน>` เพื่อสอบครบทุกรอบ ค่าเริ่มต้นสอบรอบเดียว
+
+> 📺 **Live status ของน้อง (`work`):** `🚀` เริ่ม task · `📅`/`⏱️` ETA เสร็จกี่โมง (อัปเดตทุก 15 วิและทุกครั้งที่ task จบ/retry/rewind พร้อม log ลง `.local_llm/eta.json` และ `eta.log`) · `⏳` รอตอบ · `⌛` ยังค้างอยู่ที่ step เดิม · `💬` กำลังตอบ · `🔧` กำลังเรียก tool · `📊` สรุป token/เวลา · `✅` ผ่าน · `❌` ไม่ผ่าน
+
+</details>
+
+## 🧪 สอน workflow ของคุณ
+
+สอน workflow ของคุณให้โมเดลใหญ่ แล้วให้มันทดลองใน `./lab` จนได้เครื่องมือที่พิสูจน์แล้วว่าดีกว่าเดิม:
+
+```text
+/llm-manager เรียนรู้: หาจังหวะในไฟล์ signal.csv ตอนนี้ใช้จุดที่สูงสุด อยากให้ตรงกว่านี้ ตัวอย่างงานที่ดีอยู่ใน good/
+```
+
+```text
+เรียนรู้ → ลองทำแบบเดิม → สร้างตัววัด → แก้ทีละเรื่อง ⇄ วัดและเทียบ → ทดสอบกับข้อมูลใหม่ → tools/ หรือ snippet
+```
+
+ผลจริงจาก sample lab ใน repo นี้:
+
+| attempt | gates | error | result |
+|---|---|---|---|
+| 01_baseline | pass | 1.1 | ok |
+| 02_centre | pass | 0.085 | **BEST** |
+| 03_fewer_samples | FAIL | - | หาจังหวะไม่ครบ |
+
+- **ตัววัดต้องพิสูจน์ตัวเองก่อน:** งานดีต้องผ่าน งานเสียต้องตก และวัดซ้ำต้องได้ค่าเดิม
+- **ดีขึ้นจริง ไม่ใช่บังเอิญ:** รันซ้ำ 3 ครั้ง ผลต่างต้องมากกว่าความแกว่ง และบอกงานที่แย่ลงด้วย
+- **แก้เกณฑ์ให้ตัวเองชนะไม่ได้:** แก้ตัววัดหรือตัวอย่างเมื่อไร ผลเก่าใช้เทียบไม่ได้ทันที
+- **ต้องผ่านข้อมูลที่ไม่เคยใช้จูน** และไม่มี path ของเครื่องคุณในโค้ด จึงได้เข้า `tools/` และไม่เขียนทับไฟล์เดิมจนกว่าคุณจะอนุมัติ
+- **งานใน Maya หรือ Unreal ที่เปิดอยู่:** agent ทำเองแล้วส่งผลมาให้ lab วัดด้วย `--outputs`
+- **เรื่องรสนิยม:** lab วัดไม่ได้ เปิดเทียบเองใน `lab/<ชื่อ>/outputs/`
+
+ลอง sample: `python examples/workflow_lab/make_workflow_lab.py <โฟลเดอร์>` โปรแกรมค้นหาจะข้ามโฟลเดอร์ lab เพราะมีไฟล์ `.ignore` กันโมเดลเล็กเจอเฉลย
+
+### งานเดิม ข้อมูลใหม่
+
+วางไฟล์ชุดใหม่แทนที่เดิม แล้วสั่ง `/llm-worker ทำซ้ำกับข้อมูลชุดใหม่` หรือรันเองโดยไม่เปิดโมเดลใหญ่:
+
+```text
+python -X utf8 local_llm.py repeat <แผน>
+python -X utf8 local_llm.py work <แผน> --all
+```
+
+แผนจะใช้ซ้ำได้เมื่อคำสั่งตรวจวัดความสัมพันธ์ในข้อมูล เช่น ยอดรวมตรงกับต้นทาง ไม่ใช่เทียบกับตัวเลขของชุดแรก บอกตั้งแต่ตอนวางแผนว่า "จะทำซ้ำกับข้อมูลชุดใหม่"
 
 ## 🎚️ ระดับการช่วยเหลือ
 
@@ -126,7 +220,7 @@ python install.py --model provider/model
 - **คนละเรื่องกับโหมดเร็ว/เต็ม** ซึ่งคุมความเข้มของการสอบ ใช้ร่วมกันได้: `/llm-manager เต็ม ระดับ auto: <งาน>`
 - ตัวเลขของ `auto` และ `subagent` เป็นค่าตั้งต้น ยังไม่ได้วัดเปรียบเทียบกับหลาย model
 
-## 🤝 ใครเป็นใคร: playbook สำหรับคน
+## 🤝 ใครเป็นใคร
 
 **คุณ** เป็นเจ้าของเป้าหมาย **โมเดลใหญ่** เตรียมงานและคอยช่วย **โมเดลเล็ก** ลงมือ และ **script** ตัดสินว่าผ่านหรือไม่
 
@@ -157,6 +251,7 @@ python install.py --model provider/model
 | ยังไม่รู้วิธีที่ดีที่สุด | `/llm-manager ระดับ subagent: <งาน>` |
 | น้องพลาดบ่อย | ให้พี่เพิ่มคำใบ้หรือซอยงานก่อน ถ้ายังพลาด ค่อยเปลี่ยนเป็น `auto` |
 | น้องผ่านรอบแรกเกือบหมด | ให้คิดเองเพิ่ม เช่น `/llm-setting ตั้งสัดส่วนเป็น 25:55:20` |
+| มีวิธีทำอยู่แล้ว อยากให้ดีขึ้นและใช้ซ้ำได้ | `/llm-manager เรียนรู้: <วิธีที่ทำอยู่ และอยากให้อะไรดีขึ้น>` |
 | งานขึ้น `[~]` | เปิดดูแล้วตัดสิน เพราะเรื่องรสนิยมเป็นของคุณ |
 | งานขึ้น `BLOCKED` | เรียก `/llm-worker` ด้วยโมเดลใหญ่ ให้พี่ช่วยน้อง |
 
@@ -164,25 +259,7 @@ python install.py --model provider/model
 
 > ไฟล์ที่ agent อ่านใช้คำเดียวคือ **coach / worker** เพื่อไม่ให้โมเดลเล็กสับสน `/llm-manager` เพิ่มบทบาทนี้ใน `AGENTS.md` ของโปรเจกต์ให้ โดยไม่แตะข้อความเดิมของคุณ
 
-## 🔄 Workflow
-
-```text
-/llm-manager
-   ↓
-PLAN      flagship สำรวจ environment → แตก task → ออก exam
-   ↓
-EXAM      local LLM ทำ stress test ── fail → flagship แก้ plan
-   ↓ pass
-SEAL      lock plan ด้วย hash แก้ทีหลังต้อง re-test
-   ↓
-/llm-worker
-   ↓
-EXECUTE   local LLM ทำทีละ task ⇄ script verify
-   ↓
-REPORT    output, timing และ lessons learned
-```
-
-### 🛠️ Self-healing
+## 🛠️ เมื่อโมเดลเล็กติด
 
 เมื่อ check ไม่ผ่าน ระบบ escalate ตามลำดับ:
 
@@ -193,23 +270,45 @@ REPORT    output, timing และ lessons learned
 
 Human-in-the-loop เฉพาะเมื่อ local LLM แก้ protected file, connect model ไม่ได้ หรือ repair ครบแล้วยัง fail
 
-## ✨ Features
+## 📚 อ้างอิง
 
-### 📝 Pre-flight exam
+<details>
+<summary><b>เทียบกับ subagent ทั่วไป</b></summary>
+
+| ประเด็น | 🔀 Subagent ทั่วไป | 🤖 local-llm-plan-kit |
+|---|---|---|
+| **การวางแผนและตรวจความเข้าใจ** | สั่งแล้วลงมือเลย ไม่มีด่านทดสอบว่าเข้าใจโจทย์จริง | Flagship แตก task + สอบ `exam` (`cause_effect` + `why`) + `seal` ด้วย hash ก่อนเริ่ม |
+| **เกณฑ์คำว่า "เสร็จ"** | เชื่อคำรายงานของโมเดลเอง | Script รัน check command และอัปเดต `STATE.md` เอง |
+| **การคุมบริบท (Context)** | Context โตไปเรื่อยๆ เสี่ยงหลุดโฟกัส | ส่งเฉพาะ task packet เลือกได้ทั้ง `session: fresh` และ `session: continue <key>` พร้อม auto-reset เมื่อเกินงบ |
+| **ความปลอดภัย** | อาศัยคำสั่งใน prompt เป็นหลัก | จำกัดสิทธิ์ใน agent file, ห้าม `sleep`/`Start-Sleep`, กักไฟล์นอก `May change` เข้า `.local_llm/quarantine/`, ดัก `stale_output` และตรวจ `forbidden_change` |
+| **เมื่อพลาดหรือเหตุผลบิดเบือน** | มักวนแก้ลูปเดิมหรือให้คนเข้ามาแก้ขัด | Playbook → Fallback → `on_fail_rewind` (ย้อนซ่อมต้นเหตุทั้งช่วง) → `[?]` `BREAKDOWN` → `BLOCKED` |
+| **ความโปร่งใสระหว่างรัน** | เห็นแค่ตอนจบหรือข้อความยาวเหยียด | Live polling แสดงชื่อโมเดล, step ปัจจุบัน, ลดบรรทัดซ้ำ และเส้นคั่นอ่านง่าย |
+| **ต้นทุนและความเร็ว** | ใช้โมเดลใหญ่ทำงานซ้ำๆ เปลือง token/cost | Flagship วางแผนครั้งเดียว แล้วให้ local LLM รันงานจริงด้วย cost ต่ำ |
+
+> *"Subagent ทั่วไป" ในตารางนี้คือการส่งงานให้ agent อื่นตรงๆ ไม่ใช่ระดับ `subagent` ของ kit ซึ่งยังมี script ตรวจผลและจำกัดไฟล์เหมือนทุกระดับ*
+>
+> *Subagent เหมาะกับงานสั้นๆ ที่โมเดลใหญ่ทำเองได้ทันที ส่วน `local-llm-plan-kit` สร้างมาเพื่อให้โมเดลเล็กทำงานหลายขั้นตอนได้แม่นยำ ตรวจสอบได้จริง และไม่หลุดลูปจนคนต้องเข้ามาแก้ขัดบ่อยๆ*
+
+</details>
+
+<details>
+<summary><b>ความสามารถอื่น: ข้อสอบ, ลด context, งานสร้างสรรค์, สถิติ และ A/B test</b></summary>
+
+#### Pre-flight exam
 
 Question 8 types: `recall`, `paraphrase`, `fallback`, `forbidden`, `missing`, `near_miss`, `order`, `cause_effect`
 
 Grading เป็น deterministic เทียบกับ answer key ตรงๆ ไม่ใช้ LLM-as-a-judge และมี reserve question bank กัน plan ที่ overfit กับข้อสอบ
 
-### 🥗 Context diet
+#### Context diet
 
 `diet` ตัด line ที่ไม่จำเป็นออกจาก task packet แล้ว re-run exam ถ้า score ตกจะใส่คืน
 
-### 🎨 Creative mode
+#### Creative mode
 
 Flagship กำหนด art direction, constraints และ decision rules ไว้ก่อน จากนั้น local LLM brainstorm ไอเดีย script เลือกด้วย scoring แล้วค่อย execute ส่วนเรื่อง taste รอคุณ review ตอนจบ โดยไม่ block task อื่น
 
-### 📈 Learning ledger & Reusable Probe KB
+#### Learning ledger & Reusable Probe KB
 
 Script log ทั้งฝั่ง Manager และ Worker ไว้ 2 ชั้นเพื่อให้ `llm-manager` วางแผนฉลาดขึ้นและไม่ต้อง probe ซ้ำข้ามโปรเจกต์ โดยไม่รั่วข้อมูลลับ:
 - **ส่วนตัวในแผน (`<plan>/.local_llm/`):** เก็บครบทั้ง `ledger.jsonl` (รวม error text และคำอธิบายของโมเดลสำหรับเติม `playbook.json`) และผลรัน `probes.jsonl`
@@ -225,11 +324,14 @@ Script log ทั้งฝั่ง Manager และ Worker ไว้ 2 ชั�
 | `wait` | startup, network latency, queue หรือช่วงรอผู้ใช้ตอบคำถาม |
 | `total` | wall-clock time ที่รอจริง |
 
-### 🏁 Benchmark
+#### Benchmark
 
 `bench` ทำ A/B test ของ task เดียวกันหลาย variant ใช้ quality เป็น gate แรก fail ครั้งเดียวคือตกรอบ แล้วจึงเทียบ `work` time กับ output tokens
 
-## 📊 Early benchmark
+</details>
+
+<details>
+<summary><b>ผลเทียบรูปแบบ task: script, skeleton, steps</b></summary>
 
 Setup: qwen4 บน Ollama, reasoning effort `low`, งาน CSV transform
 
@@ -243,7 +345,10 @@ Pass ทุก run แต่ sample size ยังเล็ก ตัวเล�
 
 **Takeaway:** ยิ่ง local LLM ต้อง generate token น้อย งานยิ่งจบเร็ว แต่ตัวเร็วที่สุดก็ไม่ได้ฝึกการตัดสินใจ เลือกจุดที่พอดีด้วยระดับการช่วยเหลือ
 
-## 🧰 CLI reference
+</details>
+
+<details>
+<summary><b>CLI ทั้งหมด</b></summary>
 
 ปกติ flagship เรียกให้เอง ถ้าจะรันเอง tool อยู่ที่
 `~/.config/opencode/skills/llm-worker/scripts/local_llm.py`
@@ -257,6 +362,7 @@ python -X utf8 local_llm.py doctor
 | `doctor` | health check ของ installation และ model connection |
 | `status <plan>` | ดู progress และ ETA เสร็จกี่โมง |
 | `work <plan> --all` | execute ต่อจนจบ plan |
+| `repeat <plan>` | เปิดแผนที่จบแล้วอีกครั้งสำหรับข้อมูลชุดใหม่ ไม่ต้องสอบใหม่ |
 | `report <plan>` | ดู timing และจำนวน attempts |
 | `review <plan> P1.2 accept` | approve งาน creative |
 | `review <plan> P1.2 redo --note "..."` | ส่ง feedback ให้ทำใหม่ |
@@ -265,11 +371,18 @@ python -X utf8 local_llm.py doctor
 | `mix check <plan>` / `mix suggest <plan>` | ตรวจสัดส่วน / หา task ที่ควรปรับระดับ |
 | `mix set 35:55:10 --scope user\|project\|plan` | ตั้งสัดส่วน หรือใส่ชื่อระดับแทนตัวเลข |
 | `config list` / `config set KEY VALUE --scope user\|project` | ดูหรือเปลี่ยนค่าตั้งต่างๆ |
+| `lab new NAME` / `lab check <lab>` | สร้าง lab / พิสูจน์ตัววัด |
+| `lab add <lab> NAME --why "..."` / `lab run <lab> 02` | เพิ่มวิธีใหม่ / รัน วัด และเทียบ |
+| `lab compare <lab>` | ดูตารางเทียบล่าสุด |
+| `lab promote <lab> 02 --to tools/x.py` | ทดสอบกับข้อมูลใหม่ แล้วเก็บเป็นเครื่องมือ |
 | `agents <plan>` / `agents <plan> --remove` | เพิ่มหรือเอาบล็อกบทบาทใน `AGENTS.md` ออก |
 
 ดู command ทั้งหมดด้วย `--help`
 
-## ⚙️ Configuration
+</details>
+
+<details>
+<summary><b>การตั้งค่า</b></summary>
 
 ใช้ `/llm-setting <สิ่งที่อยากปรับ>` ให้ agent ตั้งให้ หรือใช้ `config set` เอง ชั้นบนชนะชั้นล่าง:
 
@@ -292,6 +405,8 @@ python -X utf8 local_llm.py doctor
 | `time_limit.min_sec` | 120 | timeout ขั้นต่ำ (วินาที) |
 | `exam.stress_repeat` | 3 | จำนวน rounds ของ stress test |
 | `ideas` | 3 | จำนวน ideas ต่องาน creative |
+| `lab.max_rounds` | 6 | จำนวนวิธีที่ลองได้ใน lab ไม่นับวิธีเดิม |
+| `lab.repeat` | 3 | จำนวนครั้งที่รันซ้ำต่อวิธี |
 
 ดูทุกค่าพร้อมที่มาด้วย `config list`
 
@@ -312,31 +427,10 @@ python -X utf8 local_llm.py doctor
 
 </details>
 
-## 🔒 Security & privacy
+</details>
 
-- **Sandbox ไม่สมบูรณ์:** file tools เขียนนอก project ไม่ได้ แต่ script ที่ local LLM เขียนเองยังทำได้
-- **Protected files:** detect หลังไฟล์ถูกแก้แล้ว ระบบ stop ให้ แต่ไม่ rollback
-- **ไฟล์ชั่วคราวอยู่ใน project:** ทุกอย่างอยู่ใน `<project>/.tmp/llm/` เป็นข้อความที่เปิดอ่านได้ ไม่เขียนลง `%TEMP%` เพื่อไม่ให้ดูเหมือนมัลแวร์ มี `.gitignore` ในตัว และลบไฟล์ของ kit ที่เก่ากว่า 7 วันเมื่อรัน `work` ถ้าโปรแกรมป้องกันไวรัสยังบล็อก ให้ขอผู้ดูแลระบบอนุญาต
-- **ข้อสอบ:** อยู่ใน `.tmp/llm/private/` ซึ่ง file tools ของ local LLM เปิดไม่ได้ แต่ shell command ยังเปิดได้
-- **Fail-safe permissions:** ถ้า agent file หายหรือถูกแก้ tool จะไม่เรียก model
-- **Data flow:** เนื้อหางานถูกส่งไปยัง provider ของ flagship และ model ที่คุณเลือกเป็นตัว execute
-- **Local ledger:** สถิติรวมอยู่ที่ `~/.local/share/local_llm` เก็บ metrics, task type และชื่อ model ส่วน error log อยู่ใน plan folder
-- **OpenCode config:** installer ไม่อ่านและไม่แก้ `opencode.json(c)`
-
-## 🔄 Update & uninstall
-
-```text
-python install.py                      update
-python install.py --status             ดู version และไฟล์ที่ถูก modify
-python install.py --uninstall          uninstall แต่เก็บ ledger และ backups
-python install.py --uninstall --purge  uninstall พร้อมลบ ledger และ backups
-```
-
-ไฟล์ที่ถูก overwrite จะ backup ไว้ที่ `~/.config/opencode/backups/` ถ้า install fail กลางทางจะ rollback ให้ และไม่แตะ plan ใน project ของคุณ
-
-**Update จาก 0.1.0:** skill เปลี่ยนชื่อจาก `plan-for-local` และ `run-local-plan` installer ย้าย config ให้และลบโฟลเดอร์เก่าหลัง backup
-
-## 🩺 Troubleshooting
+<details>
+<summary><b>แก้ปัญหา</b></summary>
 
 | Symptom | Fix |
 |---|---|
@@ -350,7 +444,26 @@ python install.py --uninstall --purge  uninstall พร้อมลบ ledger �
 | `a plan is running now` | รอ plan จบก่อน install หรือ uninstall |
 | `wait` สูง | bottleneck อยู่ที่ network หรือ server ไม่ใช่ plan |
 
-## 📁 Project structure
+</details>
+
+<details>
+<summary><b>Update และ uninstall</b></summary>
+
+```text
+python install.py                      update
+python install.py --status             ดู version และไฟล์ที่ถูก modify
+python install.py --uninstall          uninstall แต่เก็บ ledger และ backups
+python install.py --uninstall --purge  uninstall พร้อมลบ ledger และ backups
+```
+
+ไฟล์ที่ถูก overwrite จะ backup ไว้ที่ `~/.config/opencode/backups/` ถ้า install fail กลางทางจะ rollback ให้ และไม่แตะ plan ใน project ของคุณ
+
+**Update จาก 0.1.0:** skill เปลี่ยนชื่อจาก `plan-for-local` และ `run-local-plan` installer ย้าย config ให้และลบโฟลเดอร์เก่าหลัง backup
+
+</details>
+
+<details>
+<summary><b>โครงสร้างโปรเจกต์</b></summary>
 
 ```text
 AGENT_INSTALL.md         install guide สำหรับ agent
@@ -363,26 +476,47 @@ skills/llm-worker/       executor skill + CLI
 skills/llm-setting/      settings playbook
 skills/llm-help/         help skill
 examples/lab/            sample plan 8 tasks (ระดับ agentic) + bench variants
-tests/                   installer tests
+examples/workflow_lab/   sample lab: ลอง วัด เทียบ และเก็บเครื่องมือ
+examples/benchmark/      ตัวรัน benchmark, ผลดิบ และตัวสร้างกราฟ
+tests/                   installer + benchmark tests
 ```
 
-## ⚠️ Known limitations
+</details>
 
-- Exam 100% แปลว่าเข้าใจ plan ไม่ได้ guarantee ว่างานจะสำเร็จ
-- Quality ของ output เชื่อได้เท่ากับ check command ใน plan
-- End-to-end ของ 0.5.0 ทดสอบกับ sample plan 8 tasks ระดับ `agentic` 1 รอบ กับ 1 model ผ่านรอบแรกทุก task ระดับ `auto` และ `subagent` ยังไม่ได้ทดสอบกับ model จริง
-- การให้คำใบ้ทีละขั้นและ auto-repair ทดสอบด้วย unit tests เท่านั้น เพราะ sample plan ไม่มี task ที่พลาด
-- ยังไม่ได้ทดสอบบน macOS และ Linux
-
-## 🧪 Development
+<details>
+<summary><b>สำหรับผู้พัฒนา</b></summary>
 
 ```text
 python -X utf8 -m unittest discover tests
 cd skills/llm-worker/scripts
-python -X utf8 -m unittest test_local_llm
+python -X utf8 -m unittest test_local_llm test_lab
 ```
 
-Unit tests ไม่เรียก model จริง ห้าม commit `opencode.jsonc` หรือ `config.json` ของคุณ เพราะอาจมี API key
+Unit tests ไม่เรียก model จริง ตัวเลขและกราฟ benchmark ในหน้านี้สร้างด้วย `python examples/benchmark/report.py build` ห้ามแก้มือ ห้าม commit `opencode.jsonc` หรือ `config.json` ของคุณ เพราะอาจมี API key
+
+</details>
+
+## 🔒 ความปลอดภัยและข้อมูลส่วนตัว
+
+- **Sandbox ไม่สมบูรณ์:** file tools เขียนนอก project ไม่ได้ แต่ script ที่ local LLM เขียนเองยังทำได้
+- **Protected files:** detect หลังไฟล์ถูกแก้แล้ว ระบบ stop ให้ แต่ไม่ rollback
+- **ไฟล์ชั่วคราวอยู่ใน project:** ทุกอย่างอยู่ใน `<project>/.tmp/llm/` เป็นข้อความที่เปิดอ่านได้ ไม่เขียนลง `%TEMP%` เพื่อไม่ให้ดูเหมือนมัลแวร์ มี `.gitignore` ในตัว และลบไฟล์ของ kit ที่เก่ากว่า 7 วันเมื่อรัน `work` ถ้าโปรแกรมป้องกันไวรัสยังบล็อก ให้ขอผู้ดูแลระบบอนุญาต
+- **ข้อสอบและผล lab:** กัน local LLM เจอโดยบังเอิญได้ แต่ไม่กันการจงใจเปิด `read` และ `edit` ถูกปฏิเสธ และการค้นทั้งโฟลเดอร์จะข้ามไป แต่ `grep` ที่ระบุชื่อไฟล์ตรงๆ และ shell command ยังเห็นได้ เพราะ OpenCode ตั้งสิทธิ์ `grep` ตาม path ไม่ได้
+- **lab ทำงานกับสำเนา แต่ไม่ใช่ sandbox:** สคริปต์ที่ใส่ path จริงยังแก้ไฟล์จริงได้ lab ปฏิเสธโค้ดที่เขียน path ของเฉลยตรงๆ แต่จับโค้ดที่ตั้งใจซ่อน path ไม่ได้
+- **Fail-safe permissions:** ถ้า agent file หายหรือถูกแก้ tool จะไม่เรียก model
+- **Data flow:** เนื้อหางานถูกส่งไปยัง provider ของ flagship และ model ที่คุณเลือกเป็นตัว execute
+- **Local ledger:** สถิติรวมอยู่ที่ `~/.local/share/local_llm` เก็บ metrics, task type และชื่อ model ส่วน error log อยู่ใน plan folder
+- **OpenCode config:** installer ไม่อ่านและไม่แก้ `opencode.json(c)`
+
+## ⚠️ ข้อจำกัดที่รู้แล้ว
+
+- Exam 100% แปลว่าเข้าใจ plan ไม่ได้ guarantee ว่างานจะสำเร็จ
+- Quality ของ output เชื่อได้เท่ากับ check command ใน plan
+- Benchmark หน้าแรกมาจากงาน 1 แบบ โมเดล 1 คู่ และเครื่อง 1 เครื่อง ส่วนโมเดลเล็กลำพังมีแค่ 4 รอบ
+- End-to-end ตั้งแต่ 0.5.0 ทดสอบกับ sample plan 8 tasks ระดับ `agentic` 1 รอบ กับ 1 model ผ่านรอบแรกทุก task ระดับ `auto` และ `subagent` ยังไม่ได้ทดสอบกับ model จริง
+- Workflow lab ทดสอบกับ sample และงานรวมยอดจากตาราง ยังไม่ได้ทดสอบ `--outputs` กับ Maya หรือ Unreal จริง
+- การให้คำใบ้ทีละขั้นและ auto-repair ทดสอบด้วย unit tests เท่านั้น เพราะ sample plan ไม่มี task ที่พลาด
+- ยังไม่ได้ทดสอบบน macOS และ Linux
 
 ## 📄 License
 

@@ -38,6 +38,10 @@
     "questions_per_call": 4
   },
   "ideas": 3,
+  "lab": {
+    "max_rounds": 6,
+    "repeat": 3
+  },
   "bench": {
     "screen_runs": 2,
     "runs": 5,

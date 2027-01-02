@@ -514,6 +514,53 @@ class ToolTest(unittest.TestCase):
             reply = self.fake_call(lambda *_: (0, "\n".join(map(json.dumps, events)), ""))
         self.assertEqual((reply["work_sec"], reply["in"], reply["out"], reply["text"]), (2.5, 7, 3, "hi"))
 
+    def test_usage_log_counts_every_step(self):
+        """The ledger keeps the largest context. The usage log keeps the sum, with the cache."""
+        steps = [{"input": 7, "output": 3, "reasoning": 2, "cache": {"read": 10, "write": 5}}, {"input": 1, "output": 4}]
+        events = [{"type": "step_finish", "part": {"tokens": tokens}} for tokens in steps]
+        self.fake_call(lambda *_: (0, "\n".join(map(json.dumps, events)), ""))
+        row = json.loads((Path(self.config["ledger_dir"]) / "usage.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual([row[key] for key in ("calls", "fresh", "write", "read", "out")], [2, 8, 5, 10, 9])
+        self.assertTrue(row["session"].startswith("ses_llm"))
+
+    def test_repeat_a_finished_plan_with_new_data(self):
+        self.run_command(tool.cmd_seal)
+        sealed = (self.root / ".local_llm/plan.lock.json").read_bytes()
+
+        def model(config, name, role, message, cwd, attachment=None, **_):
+            self.write("P0.txt", "ok")
+            self.write("P1.txt", "ok")
+            return self.reply()
+
+        with self.assertRaisesRegex(tool.SetupError, "P0.1, P1.1 not finished"):
+            self.run_command(tool.cmd_repeat, restart=False)
+        with mock.patch.object(tool, "call_model", model):
+            for _ in range(2):  # the example plan stops after every phase
+                self.run_command(tool.cmd_work, all=True)
+            self.assertIsNone(tool.Plan(self.root).next_task())
+            out = self.run_command(tool.cmd_repeat, restart=False)[1]
+            self.assertIn("REOPENED 2 tasks", out)
+            plan = tool.Plan(self.root)
+            self.assertEqual(plan.next_task(), "P0.1")
+            self.assertIn("**TASK ถัดไป:** P0.1", plan.state)
+            self.assertNotIn("| 20", plan.section(5))  # the old log moved to the history
+            self.assertIn("| 20", next((self.root / ".local_llm/history").glob("STATE-*.md")).read_text(encoding="utf-8"))
+            for _ in range(2):
+                self.assertEqual(self.run_command(tool.cmd_work, all=True)[0], 0)
+        self.assertEqual((self.root / ".local_llm/plan.lock.json").read_bytes(), sealed)
+        self.assertEqual([row["result"] for row in self.rows()].count("pass"), 4)
+
+    def test_restart_after_blocked(self):
+        self.config["max_attempts"] = 1
+        self.run_command(tool.cmd_seal)
+        with mock.patch.object(tool, "call_model", lambda *a, **k: self.reply()), self.assertRaises(tool.Blocked):
+            self.run_command(tool.cmd_work)
+        with self.assertRaises(tool.SetupError):
+            self.run_command(tool.cmd_repeat, restart=False)
+        self.run_command(tool.cmd_repeat, restart=True)
+        self.assertFalse((self.root / "BLOCKED.md").exists())
+        self.assertEqual(tool.attempt_state(tool.Plan(self.root), "P0.1")["count"], 0)
+
     def test_old_rows_do_not_mix_with_new_timing(self):
         row = {"plan": "p", "task": "P0.1", "kind": "code", "model": "m", "mode": "work", "attempt": 1,
                "start": "a" * 25, "end": "b" * 25, "sec": 60, "result": "pass", "estimate": 20}
@@ -859,7 +906,7 @@ class ToolTest(unittest.TestCase):
                     "type": "assistant",
                     "model": {"providerID": "gemini", "id": "gemini-4-argon", "variant": "high"},
                     "time": {"created": 1_611_000, "completed": 1_640_000},
-                    "tokens": {"input": 3000, "output": 400, "reasoning": 0, "cache": {"read": 9000}},
+                    "tokens": {"input": 3000, "output": 400, "reasoning": 0, "cache": {"read": 8000, "write": 1000}},
                 },
                 {
                     "id": "msg_trailing_user",
@@ -1229,6 +1276,16 @@ class CoachTest(ToolTest):
         self.assertEqual(saved, {"mix": {"level": "auto", "target": "60:30:10"}})
         with self.assertRaises(tool.SetupError):
             run("set", value="90:90:90", scope="project", dir=self.root, reason=None, level=None)
+
+    def test_list_answer_inside_quotes(self):
+        """The lab run answered '["B", "C", "A"]' as text. The order still has to be right."""
+        question = {"answer": ["B", "C", "A"]}
+        for answer in (["B", "C", "A"], '["B", "C", "A"]', ' ["b","c","a"] '):
+            self.assertTrue(tool.is_correct(question, answer), answer)
+        for answer in ('["C", "B", "A"]', '["B", "C"]', '["B", "C", "A"', "B, C, A", "", None, 3, "[" * 100_000):
+            self.assertFalse(tool.is_correct(question, answer), str(answer)[:20])
+        self.assertTrue(tool.is_correct({"answer": "[x]"}, "[x]"))  # text answers are compared as before
+        self.assertFalse(tool.is_correct({"answer": "B"}, '["B"]'))
 
     # ---------- plan rules ----------
 

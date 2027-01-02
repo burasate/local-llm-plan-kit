@@ -52,6 +52,8 @@ description: Show or change the settings of the local LLM plan kit - help level,
 | งาน Maya/UE ที่เปิดโปรแกรมนาน | `time_limit.min_sec` 120 → 300 และ `timeout_sec.check` 300 → 900 |
 | พลาดแล้ว `BLOCKED` เร็วไป | `max_attempts` 3 → 4 |
 | เสียเวลาลองซ้ำนาน | `max_attempts` 3 → 2 (น้องจะได้คำใบ้แค่ 1 ข้อ) |
+| lab หยุดเร็วไป หรือผลแกว่งมาก | `lab.max_rounds` 6 → 10 หรือ `lab.repeat` 3 → 5 |
+| lab ช้าเพราะงานแต่ละรอบนาน | `lab.repeat` 3 → 2 (เห็นความแกว่งน้อยลง) |
 | สอบนาน | ใช้โหมดเร็วของ `/llm-manager` ก่อน ถ้าใช้โหมดเต็มประจำ ลด `exam.stress_repeat` 3 → 2 |
 | ข้อสอบได้ `over budget` | ลดขนาด packet ก่อน ถ้าโมเดลรับได้จริง เพิ่ม `budget.packet_max_tokens` |
 | `context reached ... tokens` บ่อย | ซอย task ก่อน ถ้าโมเดลมี context ใหญ่ เพิ่ม `budget.work_warn_tokens` |

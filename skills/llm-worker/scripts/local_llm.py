@@ -15,6 +15,7 @@ Standard library only. Settings are in ../config.json, and a project can have it
   python -X utf8 local_llm.py next    <plan>
   python -X utf8 local_llm.py done    <plan> P1.2 [--note "cause and fix"]
   python -X utf8 local_llm.py work    <plan> [P1.2 | --all]
+  python -X utf8 local_llm.py repeat  <plan> [--restart]
   python -X utf8 local_llm.py unblock <plan> P1.2 [--approved]
   python -X utf8 local_llm.py idea    <plan> P1.2 [--diagram]
   python -X utf8 local_llm.py review  <plan> P1.2 accept|redo [--note "..."]
@@ -25,6 +26,11 @@ Standard library only. Settings are in ../config.json, and a project can have it
   python -X utf8 local_llm.py mix     set LEVEL|RUN:GUIDE:SOLVE --scope user|project|plan [--dir DIR] [--reason "..."]
   python -X utf8 local_llm.py config  list | get KEY | set KEY VALUE | unset KEY | validate [--scope user|project] [--dir DIR]
   python -X utf8 local_llm.py agents  <plan> [--project DIR] [--remove]
+  python -X utf8 local_llm.py lab     new NAME [--goal "..."] [--project DIR]
+  python -X utf8 local_llm.py lab     check|compare <lab folder>
+  python -X utf8 local_llm.py lab     add <lab folder> NAME --why "..." [--from 02]
+  python -X utf8 local_llm.py lab     run <lab folder> 02 [--outputs DIR ...]
+  python -X utf8 local_llm.py lab     promote <lab folder> 02 --to tools/x.py [--snippet TOPIC/KEY --fact "..."] [--replace]
 
 Exit code: 0 = ok, 1 = failed, 2 = wrong usage or setup, 3 = plan is blocked.
 """
@@ -52,6 +58,7 @@ import check_plan
 import creative
 import guard
 import kb
+import lab
 import ledger
 import mix
 import settings
@@ -59,7 +66,7 @@ import settings
 CONFIG = Path(__file__).resolve().parent.parent / "config.json"
 TYPES = ("recall", "paraphrase", "fallback", "forbidden", "missing", "near_miss", "order", "cause_effect")
 NOT_IN_PLAN = "NOT_IN_PLAN"
-TMP_SWEPT = ("checks", "packets", "bench")  # folders in .tmp/llm that only this tool writes
+TMP_SWEPT = ("checks", "packets", "bench", "lab")  # folders in .tmp/llm that only this tool writes
 TMP_KEEP_DAYS = 7
 AGENTS_TEMPLATE = Path(__file__).resolve().parents[2] / "llm-manager" / "references" / "AGENTS.template.md"
 AGENTS_START, AGENTS_END = "<!-- local-llm-plan-kit:start -->", "<!-- local-llm-plan-kit:end -->"
@@ -513,6 +520,14 @@ def drop_session(plan, key):
         save_json(plan.meta / "sessions.json", data)
 
 
+def log_usage(config, row):
+    """Add one line per session to usage.jsonl: numbers only, so the real total can be counted, exams included."""
+    path = ledger.shared_dir(config) / "usage.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(row) + "\n")
+
+
 def call_model(config, model, role, message, cwd, attachment=None, limit=None, label="", session_id=None,
                on_progress=None, workspace=None):
     """Run one session (fresh by default, or resume `session_id`). `message` must be a fixed string.
@@ -571,6 +586,7 @@ def call_model(config, model, role, message, cwd, attachment=None, limit=None, l
             except OSError:
                 pass  # still open in the stopped session. sweep_tmp removes it later
     text, tokens_in, tokens_out, errors, stamps = [], 0, 0, [], []
+    usage = {"calls": 0, "fresh": 0, "write": 0, "read": 0, "out": 0}
     for line in out.splitlines():
         try:
             event = json.loads(line)
@@ -585,9 +601,13 @@ def call_model(config, model, role, message, cwd, attachment=None, limit=None, l
             text.append(part.get("text", ""))
         elif event.get("type") == "step_finish":
             tokens = part.get("tokens") or {}
-            used = tokens.get("input", 0) + (tokens.get("cache") or {}).get("read", 0)
+            cache = tokens.get("cache") or {}
+            used = tokens.get("input", 0) + cache.get("read", 0)
             tokens_in = max(tokens_in, used)  # the fullest the context ever was
             tokens_out += tokens.get("output", 0)
+            for key, value in (("calls", 1), ("fresh", tokens.get("input", 0)), ("write", cache.get("write", 0)),
+                               ("read", cache.get("read", 0)), ("out", tokens.get("output", 0) + tokens.get("reasoning", 0))):
+                usage[key] += value or 0
         elif event.get("type") == "error":
             errors.append(json.dumps(event.get("error", event), ensure_ascii=False)[:TAIL])
     if code is None:
@@ -598,6 +618,8 @@ def call_model(config, model, role, message, cwd, attachment=None, limit=None, l
         errors.append(f"exit {code}: {err.strip()[-TAIL:]}")
     elif not text and not errors:
         errors.append("empty reply")
+    log_usage(config, {"at": ledger.stamp(start), "session": session, "role": role, "model": model, **usage,
+                       "sec": round(time.time() - start, 1)})
     return {"text": "\n".join(text).strip(), "in": tokens_in, "out": tokens_out,
             "sec": time.time() - start,
             # Check-in is the first sign of an answer, check-out is the last. The start of the
@@ -619,9 +641,19 @@ def normal(value):
     return text
 
 
+def unquoted_list(answer):
+    """Return the list in '["B", "A"]', or the answer itself. Small models often put quotes around a list."""
+    if not isinstance(answer, str) or not answer.strip().startswith("["):
+        return answer
+    try:
+        return json.loads(answer)  # text that starts with [ can only be a list
+    except (ValueError, RecursionError):
+        return answer
+
+
 def is_correct(question, answer):
     accepted = [question["answer"], *question.get("accept", [])]
-    return any(normal(answer) == normal(item) for item in accepted)
+    return any(normal(unquoted_list(answer) if isinstance(item, list) else answer) == normal(item) for item in accepted)
 
 
 def parse_reply(text):
@@ -1029,7 +1061,8 @@ def parse_session_export(data, started_at=None):
             if isinstance(created, (int, float)) and created >= max(0, started_ms - 1000):
                 tok = msg.get("tokens") if isinstance(msg.get("tokens"), dict) else {}
                 cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
-                used_in = int(tok.get("input") or 0) + int(cache.get("read") or 0)
+                # Text that is written to the cache was read by the model as well.
+                used_in = sum(int(value or 0) for value in (tok.get("input"), cache.get("read"), cache.get("write")))
                 used_out = int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
                 in_peak = max(in_peak, used_in)
                 out_total += used_out
@@ -1843,6 +1876,8 @@ def project_settings(args):
     if getattr(args, "scope", None) == "plan":  # mix set --scope plan --dir PLAN
         plan = args.dir or cwd
     folders = [getattr(args, "project", None)]
+    if getattr(args, "lab", None):  # <project>/lab/<name>
+        folders.append(Path(args.lab).resolve().parent.parent)
     if plan:
         folder = Path(plan).resolve()
         folders += [load_json(folder / ".local_llm" / "plan.lock.json", {}).get("project"), folder]
@@ -2401,6 +2436,36 @@ def cmd_work(config, args):
     return 0
 
 
+def cmd_repeat(config, args):
+    """Open a finished plan again for new data. The plan itself does not change, so the seal stays valid."""
+    plan = Plan(args.plan)
+    plan.verify_seal()
+    left = [task for task, mark in plan.rows if mark not in "x~"]
+    if left and not args.restart:
+        raise SetupError(f"{', '.join(left)} not finished. Finish the plan first, or use --restart to drop this run")
+    stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+    raw = plan.state_path.read_bytes().decode("utf-8")
+    write_atomic(plan.meta / "history" / f"STATE-{stamp}.md", raw)
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    text = re.sub(r"^(\|\s*\[)[x~?!](\]\s*\|\s*P\d)", r"\g<1> \g<2>", raw.replace("\r\n", "\n"), flags=re.M)
+    text = re.sub(r"^(\*\*(?:TASK ถัดไป|NEXT TASK):\*\*)[^\n]*", rf"\g<1> {plan.rows[0][0]}", text, count=1, flags=re.M)
+    # The log rows of the last run are in the history now. Without this the file would grow with every repeat.
+    text = re.sub(r"^\| \d{4}-\d\d-\d\d \d\d:\d\d \|[^\n]*\n?", "", text, flags=re.M)
+    write_atomic(plan.state_path, text.replace("\n", newline))
+    for name in ("attempts.json", "sessions.json", "rewinds.json", "repairs.json", "open.json"):
+        (plan.meta / name).unlink(missing_ok=True)
+    blocked = plan.folder / "BLOCKED.md"
+    if blocked.is_file():
+        os.replace(blocked, plan.meta / "history" / f"BLOCKED-{stamp}.md")
+    plan.reload()
+    plan.verify_seal()
+    risky = [task for task, body in plan.tasks.items() if check_plan.task_info(body)["risk"] == "irreversible"]
+    if risky:
+        print(f"WARN these tasks cannot be undone and will run again: {', '.join(risky)}")
+    print(f"REOPENED {len(plan.rows)} tasks for new data. NEXT: work {plan.folder} --all")
+    return 0
+
+
 def cmd_unblock(config, args):
     plan = Plan(args.plan)
     plan.verify_seal()
@@ -2621,13 +2686,61 @@ def cmd_probe(config, args):
         raise SetupError(str(exc)) from exc
 
 
+# ---------- lab ----------
+
+def cmd_lab(config, args):
+    """Try a workflow, measure it, compare changes and keep the winner. The rules are in lab.py."""
+    action, limits = args.lab_action, config["lab"]
+    try:
+        if action == "new":
+            folder = lab.create(args.project or Path.cwd(), args.name, args.goal)
+            print(f"created {folder}\nNEXT write LAB.md, lab.json, measure.py, the samples and attempts/01_baseline. "
+                  "Then: lab check")
+            return 0
+        room = lab.Lab(args.lab)
+        if action == "add":
+            print(f"created {lab.add(room, args.name, args.why, args.source)}\nNEXT change one thing in it. Then: lab run")
+            return 0
+        if action == "compare":
+            print(lab.report(room, limits["max_rounds"]))
+            return 0
+        runner = lab.Runner(room, run_process, tmp_dir(room.project, "lab"), config["timeout_sec"]["check"],
+                            config["bench"]["max_copy_mb"])
+        start = time.time()
+        try:
+            if action == "check":
+                found = lab.check(room, runner)
+                for ok, text in found:
+                    print(f"{'PASS' if ok else 'FAIL'} {text}")
+                return 0 if all(ok for ok, _ in found) else 1
+            ready = [Path(folder).resolve() for folder in args.outputs or ()]
+            if action == "run":
+                row = lab.run_attempt(room, runner, args.attempt, limits["repeat"], limits["max_rounds"], ready)
+                print(f"{'PASS' if row['passed'] else 'FAIL'} {row['attempt']}")
+                for reason in row["reasons"]:
+                    print(f"  {reason}")
+                print(lab.report(room, limits["max_rounds"]))
+                return 0 if row["passed"] else 1
+            ok, text = lab.promote(room, runner, args.attempt, args.to, limits["repeat"], ledger.shared_dir(config),
+                                   args.snippet, args.fact, args.gotcha, args.replace, ready)
+            lab.report(room, limits["max_rounds"])
+            print(f"{'PASS' if ok else 'FAIL'} {text}")
+            return 0 if ok else 1
+        finally:
+            update_prep(config, None, probe_sec=time.time() - start)
+    except ValueError as exc:  # LabError, and the errors of kb.py
+        raise SetupError(str(exc)) from exc
+
+
 # ---------- bench ----------
 
 def bench_copy(config, plan, source, overlay, target):
     """A clean project without the plan, plus the files that this variant prepares."""
     ignored = {name.casefold() for name in config["ignore_dirs"]}
     # Without the .tmp folder, because the copy is made inside it.
-    hidden = {os.path.normcase(str(path)) for path in [*plan_files(plan), Path(source).joinpath(*guard.KIT_TMP)]}
+    # Without the labs, because they hold tuned values and answers.
+    hidden = {os.path.normcase(str(path)) for path in [*plan_files(plan), Path(source).joinpath(*guard.KIT_TMP),
+                                                       *lab.folders(source)]}
 
     def skip(folder, names):
         return [name for name in names if name.casefold() in ignored
@@ -2709,7 +2822,7 @@ def cmd_bench(config, args):
     source = Path(args.fixture).resolve() if args.fixture else plan.project().resolve()
     if not source.is_dir():
         raise SetupError(f"folder not found: {source}")
-    size = sum(info[0] for info in guard.snapshot(source, config["ignore_dirs"]).values())
+    size = sum(info[0] for info in guard.snapshot(source, config["ignore_dirs"], lab.folders(source)).values())
     if size > config["bench"]["max_copy_mb"] * 1_000_000:
         raise SetupError(f"{source} is {size / 1e6:.0f} MB. Use --fixture with a small sample")
     for name in variants:
@@ -2844,6 +2957,8 @@ def build_parser():
     work = add("work", cmd_work, "plan", model=True)
     work.add_argument("task", nargs="?")
     work.add_argument("--all", action="store_true")
+    add("repeat", cmd_repeat, "plan").add_argument(
+        "--restart", action="store_true", help="also when the last run is not finished")
     add("unblock", cmd_unblock, "plan", "task").add_argument(
         "--approved", action="store_true", help="the user agreed to continue")
     add("idea", cmd_idea, "plan", "task", model=True).add_argument("--diagram", action="store_true")
@@ -2880,6 +2995,36 @@ def build_parser():
             sub.add_argument("value")
         sub.add_argument("--scope", choices=("user", "project"), required=name in ("set", "unset"))
         sub.add_argument("--dir", help="project folder (default: current folder)")
+
+    lab_sub = commands.add_parser("lab").add_subparsers(dest="lab_action", required=True)
+    for name, about in (("new", "create <project>/lab/NAME with templates"),
+                        ("check", "prove that measure.py can tell good from bad"),
+                        ("add", "start the next attempt as a copy of an earlier one"),
+                        ("run", "run one attempt, measure it and compare"),
+                        ("compare", "show the table again"),
+                        ("promote", "test the winner on unseen samples and copy it to the project")):
+        sub = lab_sub.add_parser(name, help=about, description=about)
+        sub.set_defaults(function=cmd_lab)
+        if name != "new":
+            sub.add_argument("lab", help="<project>/lab/<name>")
+        if name in ("new", "add"):
+            sub.add_argument("name")
+        if name in ("run", "promote"):
+            sub.add_argument("attempt", help="the folder name or its number, for example 02")
+            sub.add_argument("--outputs", nargs="+", metavar="DIR",
+                             help="outputs made by hand, for example in a live editor. One folder per run, with a folder per case")
+        if name == "new":
+            sub.add_argument("--goal")
+            sub.add_argument("--project", help="default: current folder")
+        if name == "add":
+            sub.add_argument("--why", required=True, help="what changes, and which number should get better")
+            sub.add_argument("--from", dest="source", help="attempt to copy (default: the baseline)")
+        if name == "promote":
+            sub.add_argument("--to", required=True, help="file or folder in the project, for example tools/x.py")
+            sub.add_argument("--snippet", metavar="TOPIC/KEY", help="also save it for other projects")
+            sub.add_argument("--fact", help="what the snippet does and when to use it")
+            sub.add_argument("--gotcha")
+            sub.add_argument("--replace", action="store_true", help="the user agreed to overwrite")
 
     agents = add("agents", cmd_agents, "plan")
     agents.add_argument("--project", help="folder where the work happens, before the plan is sealed")
